@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# User config, cache, logs & runtime files (do not commit personal settings)
+config.json
+*.pid
+*.log
+*.tmp
+*.part
+.cache/
+
+# Secrets / environment
+.env
+.env.*
+*.key
+*.pem
+
+# Editors & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
