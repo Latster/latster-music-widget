@@ -2,6 +2,12 @@
   <img src="https://i.imgur.com/5hhmpK9.png" alt="Latster_title"/>
 </p>
 
+<p align="center">
+  <img src="https://i.imgur.com/UDsfnpn.png" alt="Compact Horizontal View" height="240"/>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="https://i.imgur.com/qTHXSkd.png" alt="Expanded Vertical View" height="240"/>
+</p>
+
 # Latster Music Widget
 
 A simple, resizable glass music widget for your Linux desktop.  
@@ -24,7 +30,7 @@ Built as the first app in the Latster desktop series.
 
 1. Download the repository:
    ```bash
-   git clone https://github.com/rnz5/latster-music-widget.git
+   git clone https://github.com/Latster/latster-music-widget.git
    cd latster-music-widget
    ```
 
