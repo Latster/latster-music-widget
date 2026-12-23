@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://imgur.com/a/bmPxYCb" alt="title" width="500">
+  <img src="https://i.imgur.com/5hhmpK9.png" alt="Latster_title"/>
 </p>
 
 # Latster Music Widget
