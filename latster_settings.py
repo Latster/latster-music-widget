@@ -426,8 +426,6 @@ class SettingsWindow(Gtk.Window):
             ("Volume slider", self._switch("show_volume")),
             ("Shuffle & repeat", self._switch("show_extra_controls"),
              "Shown in vertical mode or wide cards (480px+)"),
-            ("Synced lyrics", self._switch("show_lyrics"),
-             "Shown in tall vertical cards when lyrics are found"),
             "Placement",
             ("Lock position & size", self._switch("locked"),
              "Prevent accidental dragging or resizing"),
@@ -572,7 +570,11 @@ class SettingsWindow(Gtk.Window):
             if not txt:
                 entry.set_text(self.app.cfg["player"])
 
-        w.connect("changed", lambda *_: commit())
+        def on_combo_changed(_combo):
+            if w.get_active() >= 0:
+                commit()
+
+        w.connect("changed", on_combo_changed)
         entry.connect("activate", commit)
         entry.connect("focus-out-event", lambda *_: commit() or False)
         self._syncers.append(lambda: entry.set_text(self.app.cfg["player"]))
@@ -655,9 +657,12 @@ class SettingsWindow(Gtk.Window):
             return True
         mods = event.state & Gtk.accelerator_get_default_mod_mask()
         accel = Gtk.accelerator_name(event.keyval, mods)
+        prev_hotkey = self.app.cfg["hotkey"]
         self._capturing_hotkey = False
         self.hotkey_btn.get_style_context().remove_class("suggested-action")
         self.app.update_config({"hotkey": accel})
+        if prev_hotkey and self.app.cfg["hotkey"] == prev_hotkey:
+            self.app.apply_hotkey()
         self.refresh_hotkey_ui()
         return True
 

@@ -58,12 +58,15 @@ class BaseGlassWidget(Gtk.Window):
         self.APP_NAME = app_name
         self.cfg = load_config(app_name)
         self.wanted = force_visible or self.cfg["start_visible"]
+        self.auto_hidden = False
         self.shown = False
         self.save_source = 0
         self.dragging = False
         self.drag_save = 0
         self.resizing = False
         self.resize_save = 0
+        self._resize_noop_timer = 0
+        self._applying_interactive = False
         self._cur_w = self.cfg["width"]
         self._cur_h = self.cfg["height"]
         self.bound_hotkey = None
@@ -91,6 +94,7 @@ class BaseGlassWidget(Gtk.Window):
             | Gdk.EventMask.LEAVE_NOTIFY_MASK
         )
         self.connect("button-press-event", self.on_press)
+        self.connect("button-release-event", self.on_release)
         self.connect("motion-notify-event", self.on_motion)
         self.connect("enter-notify-event", self.on_enter)
         self.connect("leave-notify-event", self.on_leave)
@@ -148,6 +152,9 @@ class BaseGlassWidget(Gtk.Window):
             edge = self.resize_edge(event.x, event.y)
             if edge is not None:
                 self.resizing = True
+                if self._resize_noop_timer:
+                    GLib.source_remove(self._resize_noop_timer)
+                self._resize_noop_timer = GLib.timeout_add(450, self._finish_resize_noop)
                 self.on_resize_start()
                 self.begin_resize_drag(edge, event.button, int(event.x_root), int(event.y_root), event.time)
                 return True
@@ -155,6 +162,19 @@ class BaseGlassWidget(Gtk.Window):
             self.begin_move_drag(event.button, int(event.x_root), int(event.y_root), event.time)
         elif event.button == 3:
             self.show_menu(event)
+        return False
+
+    def on_release(self, _w, event):
+        if event.button == 1 and self.resizing and not self.resize_save:
+            self._finish_resize_noop()
+        return False
+
+    def _finish_resize_noop(self):
+        self._resize_noop_timer = 0
+        if self.resizing and not self.resize_save:
+            self.resizing = False
+            w, h = self.get_size()
+            self.on_resize_settled(w, h)
         return False
 
     def on_resize_start(self):
@@ -166,8 +186,14 @@ class BaseGlassWidget(Gtk.Window):
     def on_resize_settled(self, width, height):
         pass
 
+    def on_config_updated(self, changed):
+        pass
+
     def on_configure(self, _w, event):
         if self.shown and (event.width != self._cur_w or event.height != self._cur_h):
+            if self._resize_noop_timer:
+                GLib.source_remove(self._resize_noop_timer)
+                self._resize_noop_timer = 0
             self._cur_w, self._cur_h = event.width, event.height
             self.on_window_resized(event.width, event.height, from_resize=True)
             if self.resizing:
@@ -190,14 +216,22 @@ class BaseGlassWidget(Gtk.Window):
             x, y = self.get_position()
             changes["pos_x"] = x
             changes["pos_y"] = y
-        self.update_config(changes)
+        self._applying_interactive = True
+        try:
+            self.update_config(changes)
+        finally:
+            self._applying_interactive = False
         return False
 
     def save_dragged_pos(self):
         self.drag_save = 0
         self.dragging = False
         x, y = self.get_position()
-        self.update_config({"pos_x": x, "pos_y": y})
+        self._applying_interactive = True
+        try:
+            self.update_config({"pos_x": x, "pos_y": y})
+        finally:
+            self._applying_interactive = False
         return False
 
     def on_enter(self, _w, _event):
@@ -213,8 +247,8 @@ class BaseGlassWidget(Gtk.Window):
         layer = self.cfg["layer"]
         self.set_keep_above(layer == "above")
         self.set_keep_below(layer == "below")
-        self.set_accept_focus(self.cfg["grab_focus"])
-        self.set_focus_on_map(self.cfg["grab_focus"])
+        self.set_accept_focus(False)
+        self.set_focus_on_map(False)
 
     def monitor_workarea(self):
         display = Gdk.Display.get_default()
@@ -263,11 +297,13 @@ class BaseGlassWidget(Gtk.Window):
             return
         self.cfg = new
         self.apply_config(changed)
+        self.on_config_updated(changed)
         self.schedule_save()
 
     def reset_config(self):
         self.cfg = dict(DEFAULTS)
         self.apply_config(None)
+        self.on_config_updated(None)
         self.schedule_save()
 
     def schedule_save(self):
@@ -306,4 +342,4 @@ class BaseGlassWidget(Gtk.Window):
             self.hotkey_status = "ok" if ok else "failed"
 
     def on_hotkey(self, *_):
-        self.set_wanted(not self.wanted)
+        self.set_wanted((not self.wanted) or self.auto_hidden)

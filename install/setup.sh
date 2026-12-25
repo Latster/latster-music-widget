@@ -13,7 +13,12 @@ for arg in "$@"; do
   case "$arg" in
     --no-deps)     DO_DEPS=0 ;;
     --no-shortcut) DO_SHORTCUT=0 ;;
-    -h|--help)     sed -n '2,3p' "$0"; exit 0 ;;
+    -h|--help)
+      printf 'Usage: %s [--no-deps] [--no-shortcut] [-h|--help]\n' "${0##*/}"
+      printf '  --no-deps      Skip system package installation\n'
+      printf '  --no-shortcut  Skip shortcut setup and auto-launch\n'
+      exit 0
+      ;;
     *)             echo "Unknown option: $arg" >&2; exit 1 ;;
   esac
 done
@@ -128,12 +133,14 @@ install_desktop_entry() {
 Type=Application
 Name=Latster Music Widget
 Comment=Latster desktop music widget settings
-Exec=python3 $root/latster-music-widget.py settings
+Exec=python3 "$root/latster-music-widget.py" settings
 Icon=$icon_path
 Terminal=false
 Categories=AudioVideo;Utility;
+StartupNotify=true
 StartupWMClass=latster-music-widget
 EOF
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps_dir" >/dev/null 2>&1 || true
 }
 
 setup_shortcut() {

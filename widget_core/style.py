@@ -48,8 +48,6 @@ def build_card_css(c, accent, ctrl_scale=1.0):
     title_px = c["title_size"]
     artist_px = c["artist_size"]
     time_px = max(10, int(round(10 * s)))
-    lyric_px = max(12, int(round(13 * s)))
-    lyric_sub_px = max(10, int(round(11 * s)))
     trough_h = max(4, int(round(4 * s)))
     knob = max(12, int(round(12 * s)))
     knob_margin = -max(4, (knob - trough_h) // 2 + 1)
@@ -79,10 +77,7 @@ def build_card_css(c, accent, ctrl_scale=1.0):
 .latster-root #title  {{ color: {t}; font-weight: 800; font-size: {title_px}px; {font} }}
 .latster-root #artist {{ color: {rgba(t, 0.74)}; font-size: {artist_px}px; {font} }}
 .latster-root #time   {{ color: {rgba(t, 0.60)}; font-size: {time_px}px; font-family: monospace; }}
-.latster-root #lyrics-current {{ color: {t}; font-weight: 700; font-size: {lyric_px}px; {font} }}
-.latster-root #lyrics-next    {{ color: {rgba(t, 0.55)}; font-size: {lyric_sub_px}px; {font} }}
-.latster-root #title, .latster-root #artist, .latster-root #time,
-.latster-root #lyrics-current, .latster-root #lyrics-next {{
+.latster-root #title, .latster-root #artist, .latster-root #time {{
     text-shadow: 0 1px 8px rgba(0, 0, 0, 0.60);
 }}
 

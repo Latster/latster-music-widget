@@ -24,7 +24,12 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
-from latster_mpris import LyricsCache, MprisClient, current_lyric_pair
+try:
+    from gi.repository import GLibUnix
+except ImportError:
+    GLibUnix = None
+
+from latster_mpris import MprisClient
 from latster_settings import SettingsWindow, load_logo_pixbuf
 from widget_core import (
     BaseGlassWidget,
@@ -40,6 +45,8 @@ PID_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "latster-musi
 
 MAX_ART_BYTES = 8 * 1024 * 1024
 ART_RETRY_SECONDS = 10
+POLL_MS = 500
+IDLE_HIDE_SEC = 12
 
 
 def fmt_time(us):
@@ -162,18 +169,6 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.col.pack_start(self.title_lbl, False, False, 0)
         self.col.pack_start(self.artist_lbl, False, False, 0)
 
-        self.lyrics_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self.lyrics_box.set_margin_top(10)
-        self.lyrics_box.set_margin_bottom(4)
-        self.lyrics_box.set_no_show_all(True)
-        self.lyric_cur_lbl = self._label("lyrics-current")
-        self.lyric_cur_lbl.set_xalign(0.5)
-        self.lyric_next_lbl = self._label("lyrics-next")
-        self.lyric_next_lbl.set_xalign(0.5)
-        self.lyrics_box.pack_start(self.lyric_cur_lbl, False, False, 0)
-        self.lyrics_box.pack_start(self.lyric_next_lbl, False, False, 0)
-        self.col.pack_start(self.lyrics_box, False, False, 0)
-
         prog = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         prog.set_margin_top(8)
         self.elapsed = Gtk.Label(label="0:00")
@@ -248,6 +243,7 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.col.pack_start(bottom, False, False, 0)
 
         self.art_url = None
+        self._art_loading = None
         self.art_gen = 0
         self.art_accent = None
         self.backdrop_pb = None
@@ -271,20 +267,19 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.last_active_mono = time.monotonic()
         self.auto_hidden = False
 
-        self.lyrics_cache = LyricsCache()
-        self.lyrics_key = None
-        self.lyrics_entries = []
-
         self.mpris = MprisClient(self.on_mpris_signal)
         self.connect("scroll-event", self.on_scroll_volume)
         atexit.register(self.cleanup)
 
         self.apply_config(None)
 
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self.on_sig_toggle)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, self.on_sig_settings)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.on_sig_quit)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.on_sig_quit)
+        for sig, cb in (
+            (signal.SIGUSR1, self.on_sig_toggle),
+            (signal.SIGUSR2, self.on_sig_settings),
+            (signal.SIGTERM, self.on_sig_quit),
+            (signal.SIGINT, self.on_sig_quit),
+        ):
+            self._add_unix_signal(sig, cb)
 
         self.restart_poll_timer()
         if open_settings:
@@ -382,6 +377,10 @@ class LatsterMusicWidget(BaseGlassWidget):
         cr.restore()
         return False
 
+    def on_config_updated(self, _changed):
+        if self.settings_win is not None:
+            self.settings_win.sync_from_config()
+
     def apply_config(self, changed):
         c = self.cfg
         keys = set(changed or ())
@@ -409,15 +408,20 @@ class LatsterMusicWidget(BaseGlassWidget):
                 self.lock_btn.set_tooltip_text("Lock position & size")
 
         if touched("width", "height", "art_scale", "art_radius", "show_art",
-                   "show_extra_controls", "show_lyrics", "title_size", "artist_size",
-                   "layout_mode"):
-            self._cur_w, self._cur_h = c["width"], c["height"]
-            self.apply_dimensions(c["width"], c["height"], from_resize=False)
-            self.resize(c["width"], c["height"])
+                   "show_extra_controls", "title_size", "artist_size", "layout_mode"):
+            if not self._applying_interactive:
+                self._cur_w, self._cur_h = c["width"], c["height"]
+                self.apply_dimensions(c["width"], c["height"], from_resize=False)
+                self.resize(c["width"], c["height"])
         else:
             self.refresh_style()
 
-        if touched("adapt_to_art", "backdrop_opacity") or (
+        need_backdrop_reload = (
+            touched("backdrop_opacity")
+            and c["backdrop_opacity"] > 0.005
+            and self.backdrop_pb is None
+        )
+        if touched("adapt_to_art") or need_backdrop_reload or (
             self.art.size != self._last_loaded_art_size and self.art_url
         ):
             if self.wanted and self.art_url:
@@ -425,16 +429,18 @@ class LatsterMusicWidget(BaseGlassWidget):
                 self.art_url = None
                 self.set_art(url)
 
-        if touched("layer", "grab_focus"):
+        if touched("layer"):
             self.apply_window_hints()
         if touched("hotkey"):
             self.apply_hotkey()
-        if touched("poll_ms") and self.poll_source:
-            self.restart_poll_timer()
         if touched("auto_hide_idle") and not c["auto_hide_idle"] and self.auto_hidden and self.wanted:
             self.auto_hidden = False
             self.show_card()
-        if touched("position_mode", "pos_x", "pos_y", "margin", "monitor", "width", "height") and self.shown:
+        if (
+            not self._applying_interactive
+            and touched("position_mode", "pos_x", "pos_y", "margin", "monitor", "width", "height")
+            and self.shown
+        ):
             self.place()
 
     def current_accent(self):
@@ -464,8 +470,7 @@ class LatsterMusicWidget(BaseGlassWidget):
     def effective_art_size(self, w, h, layout, ctrl_scale):
         pad = max(12, int(round(16 * ctrl_scale)))
         if layout == "vertical":
-            lyrics_h = int(round(44 * ctrl_scale)) if (self.cfg["show_lyrics"] and h >= 380 and self.lyrics_entries) else 0
-            ctrl_h = int(round(115 * ctrl_scale)) + lyrics_h
+            ctrl_h = int(round(115 * ctrl_scale))
             max_art = max(48, min(w - 2 * pad, h - 2 * pad - ctrl_h))
         else:
             max_art = max(48, min(h - 2 * pad, int(w * 0.45)))
@@ -501,9 +506,6 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.shuffle_btn.set_visible(show_extra)
         self.loop_btn.set_visible(show_extra)
 
-        show_lyrics = bool(c["show_lyrics"] and is_vert and h >= 380 and self.lyrics_entries)
-        self.lyrics_box.set_visible(show_lyrics)
-
         self.art.configure(art_size, art_radius, keep_pb=True)
 
         icon_px = max(18, int(round(20 * s)))
@@ -532,9 +534,6 @@ class LatsterMusicWidget(BaseGlassWidget):
         title_avail = avail if layout == "vertical" else avail - 96
         self.title_lbl.set_max_width_chars(max(8, int(title_avail / (c["title_size"] * 0.58))))
         self.artist_lbl.set_max_width_chars(max(8, int(avail / (c["artist_size"] * 0.58))))
-        lyric_px = max(12, int(round(13 * s)))
-        self.lyric_cur_lbl.set_max_width_chars(max(12, int(avail / (lyric_px * 0.55))))
-        self.lyric_next_lbl.set_max_width_chars(max(12, int(avail / (lyric_px * 0.55))))
 
     def on_resize_start(self):
         self.art.set_size_request(48, 48)
@@ -584,8 +583,22 @@ class LatsterMusicWidget(BaseGlassWidget):
     def toggle_lock(self, *_):
         self.update_config({"locked": not self.cfg["locked"]})
 
+    @staticmethod
+    def _add_unix_signal(signum, callback):
+        if GLibUnix is not None:
+            try:
+                GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signum, callback, None)
+                return
+            except TypeError:
+                try:
+                    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signum, callback)
+                    return
+                except TypeError:
+                    pass
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, callback)
+
     def open_settings(self, *_):
-        if not self.wanted:
+        if not self.wanted or self.auto_hidden:
             self.set_wanted(True)
         if self.settings_win is None:
             self.settings_win = SettingsWindow(self)
@@ -611,15 +624,15 @@ class LatsterMusicWidget(BaseGlassWidget):
         menu.show_all()
         menu.popup_at_pointer(event)
 
-    def on_sig_toggle(self):
-        self.set_wanted(not self.wanted)
+    def on_sig_toggle(self, *_):
+        self.set_wanted((not self.wanted) or self.auto_hidden)
         return True
 
-    def on_sig_settings(self):
+    def on_sig_settings(self, *_):
         self.open_settings()
         return True
 
-    def on_sig_quit(self):
+    def on_sig_quit(self, *_):
         self.quit()
         return False
 
@@ -668,9 +681,15 @@ class LatsterMusicWidget(BaseGlassWidget):
     def on_scroll_volume(self, _w, event):
         if not self.cfg["show_volume"]:
             return False
-        delta = 0.05 if event.direction == Gdk.ScrollDirection.UP else (
-            -0.05 if event.direction == Gdk.ScrollDirection.DOWN else 0.0
-        )
+        delta = 0.0
+        if event.direction == Gdk.ScrollDirection.UP:
+            delta = 0.05
+        elif event.direction == Gdk.ScrollDirection.DOWN:
+            delta = -0.05
+        elif event.direction == Gdk.ScrollDirection.SMOOTH:
+            ok, _dx, dy = event.get_scroll_deltas()
+            if ok and dy != 0.0:
+                delta = -dy * 0.05
         if delta == 0.0:
             return False
         cur = self.vol.get_value()
@@ -697,13 +716,14 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.mpris.set_loop(nxt)
 
     def set_art(self, url):
-        if url == self.art_url and self.art.pb is not None:
-            return
         if url and url == self.art_fail_url and time.monotonic() < self.art_fail_until:
             return
-        self.art_url = url
-        self.art_gen += 1
         if not url or not url.startswith(("http://", "https://", "file://", "data:image/")):
+            if url == self.art_url and self.art.pb is None and self._art_loading is None:
+                return
+            self.art_url = url
+            self.art_gen += 1
+            self._art_loading = None
             self.art.set_pixbuf(None)
             self.backdrop_pb = None
             self._last_loaded_art_size = 0
@@ -712,6 +732,12 @@ class LatsterMusicWidget(BaseGlassWidget):
             return
         make_backdrop = self.cfg.get("backdrop_opacity", 0.0) > 0.005
         req_size = self.art.size
+        req = (url, req_size, self.cfg["adapt_to_art"], make_backdrop)
+        if url == self.art_url and (self.art.pb is not None or self._art_loading == req):
+            return
+        self.art_url = url
+        self.art_gen += 1
+        self._art_loading = req
         threading.Thread(
             target=self.art_worker,
             daemon=True,
@@ -722,7 +748,12 @@ class LatsterMusicWidget(BaseGlassWidget):
         path = None
         try:
             path = self.fetch_art(url)
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, False)
+            raw_pb = GdkPixbuf.Pixbuf.new_from_file(path)
+            rw, rh = raw_pb.get_width(), raw_pb.get_height()
+            if rw != rh:
+                side = min(rw, rh)
+                raw_pb = raw_pb.new_subpixbuf((rw - side) // 2, (rh - side) // 2, side, side)
+            pb = raw_pb.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR)
             accent = accent_from_pixbuf(pb) if adapt else None
             backdrop = pb.scale_simple(18, 18, GdkPixbuf.InterpType.HYPER) if make_backdrop else None
         except Exception:
@@ -749,16 +780,27 @@ class LatsterMusicWidget(BaseGlassWidget):
                     data = resp.read(MAX_ART_BYTES + 1)
             if len(data) > MAX_ART_BYTES:
                 raise ValueError("cover too large")
-            tmp = path + ".part"
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, path)
+            fd, tmp = tempfile.mkstemp(dir=self.cache_dir, prefix="art-", suffix=".part")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
             self.prune_cache()
         return path
 
     def prune_cache(self, keep=40):
         try:
-            files = [os.path.join(self.cache_dir, n) for n in os.listdir(self.cache_dir)]
+            files = [
+                os.path.join(self.cache_dir, n)
+                for n in os.listdir(self.cache_dir)
+                if not n.endswith(".part")
+            ]
             files.sort(key=os.path.getmtime)
             for old in files[:-keep]:
                 os.remove(old)
@@ -767,6 +809,7 @@ class LatsterMusicWidget(BaseGlassWidget):
 
     def on_art(self, gen, pb, accent, backdrop, size):
         if gen == self.art_gen:
+            self._art_loading = None
             self._last_loaded_art_size = size
             self.art.set_pixbuf(pb)
             self.backdrop_pb = backdrop
@@ -776,6 +819,7 @@ class LatsterMusicWidget(BaseGlassWidget):
 
     def on_art_failed(self, url, gen):
         if gen == self.art_gen:
+            self._art_loading = None
             self.art.set_pixbuf(None)
             self.backdrop_pb = None
             self.set_art_accent(None)
@@ -790,37 +834,10 @@ class LatsterMusicWidget(BaseGlassWidget):
             self.art_accent = accent
             self.refresh_style()
 
-    def update_lyrics_track(self, title, artist, length_us):
-        key = (title.strip(), artist.strip())
-        if key == self.lyrics_key:
-            return
-        self.lyrics_key = key
-        self.lyrics_entries = []
-        self.lyrics_box.set_visible(False)
-        if not self.cfg["show_lyrics"] or not key[0]:
-            return
-        self.lyrics_cache.get(title, artist, length_us / 1_000_000.0, self.on_lyrics_loaded)
-
-    def on_lyrics_loaded(self, key, entries):
-        if key != self.lyrics_key:
-            return False
-        self.lyrics_entries = entries
-        layout = self.effective_layout(self._cur_w, self._cur_h)
-        show = bool(self.cfg["show_lyrics"] and layout == "vertical" and self._cur_h >= 380 and entries)
-        self.lyrics_box.set_visible(show)
-        return False
-
-    def refresh_lyrics_line(self, pos_us):
-        if not self.lyrics_entries or not self.lyrics_box.get_visible():
-            return
-        cur, nxt = current_lyric_pair(self.lyrics_entries, pos_us / 1_000_000.0)
-        self._set_text(self.lyric_cur_lbl, cur or "♪")
-        self._set_text(self.lyric_next_lbl, nxt)
-
     def restart_poll_timer(self):
         if self.poll_source:
             GLib.source_remove(self.poll_source)
-        self.poll_source = GLib.timeout_add(self.cfg["poll_ms"], self.on_tick)
+        self.poll_source = GLib.timeout_add(POLL_MS, self.on_tick)
 
     def on_tick(self):
         if self.wanted:
@@ -838,7 +855,6 @@ class LatsterMusicWidget(BaseGlassWidget):
     def show_idle(self, message):
         self._set_text(self.title_lbl, message)
         self._set_text(self.artist_lbl, "")
-        self.lyrics_box.set_visible(False)
         self.set_art(None)
         self.length_us = 0
         self._set_text(self.elapsed, "0:00")
@@ -852,7 +868,7 @@ class LatsterMusicWidget(BaseGlassWidget):
         now = time.monotonic()
 
         if snap is None:
-            if self.cfg["auto_hide_idle"] and (now - self.last_active_mono) >= self.cfg["idle_hide_sec"]:
+            if self.cfg["auto_hide_idle"] and (now - self.last_active_mono) >= IDLE_HIDE_SEC:
                 self.auto_hidden = True
                 self.hide_card()
                 return
@@ -867,7 +883,7 @@ class LatsterMusicWidget(BaseGlassWidget):
             if self.auto_hidden:
                 self.auto_hidden = False
                 self.show_card()
-        elif self.cfg["auto_hide_idle"] and (now - self.last_active_mono) >= self.cfg["idle_hide_sec"]:
+        elif self.cfg["auto_hide_idle"] and (now - self.last_active_mono) >= IDLE_HIDE_SEC:
             self.auto_hidden = True
             self.hide_card()
             return
@@ -891,9 +907,6 @@ class LatsterMusicWidget(BaseGlassWidget):
             pos_us = snap["pos_us"]
             self.seek.set_value(min(1.0, pos_us / self.length_us) if self.length_us > 0 else 0)
             self._set_text(self.elapsed, fmt_time(pos_us))
-            self.refresh_lyrics_line(pos_us)
-
-        self.update_lyrics_track(snap["title"], snap["artist"], self.length_us)
 
         if snap["volume"] is not None and now > self.vol_hold:
             v = max(0.0, min(1.0, snap["volume"]))

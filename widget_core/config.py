@@ -91,7 +91,6 @@ DEFAULTS = {
     "show_time": True,
     "show_volume": True,
     "show_extra_controls": True,
-    "show_lyrics": True,
     "layout_mode": "auto",
     "position_mode": "center",
     "pos_x": 100,
@@ -116,9 +115,6 @@ DEFAULTS = {
     "layer": "normal",
     "start_visible": False,
     "auto_hide_idle": False,
-    "idle_hide_sec": 12,
-    "grab_focus": False,
-    "poll_ms": 500,
     "hotkey": "",
 }
 
@@ -135,8 +131,6 @@ RANGES = {
     "pos_x": (-10000, 20000),
     "pos_y": (-10000, 20000),
     "monitor": (-1, 15),
-    "idle_hide_sec": (3, 300),
-    "poll_ms": (250, 5000),
 }
 FLOATS = {
     "card_opacity": (0.0, 1.0),
@@ -149,12 +143,10 @@ BOOLS = (
     "show_time",
     "show_volume",
     "show_extra_controls",
-    "show_lyrics",
     "locked",
     "adapt_to_art",
     "start_visible",
     "auto_hide_idle",
-    "grab_focus",
 )
 
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
