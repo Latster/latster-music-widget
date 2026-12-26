@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://i.imgur.com/5hhmpK9.png" alt="Latster_title"/>
+  <img src="https://i.imgur.com/DhcFWPc.png" alt="Latster_title"/>
 </p>
 
 <p align="center">
