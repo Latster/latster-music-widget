@@ -24,7 +24,7 @@ from .pack import (
     revert_last_pack,
     validate_manifest,
 )
-from .style import accent_from_pixbuf, build_card_css, hexcol, hex_rgb, icon_color_on, rgba
+from .style import accent_from_image, build_card_css, hexcol, hex_rgb, icon_color_on, rgba
 from .window import BaseGlassWidget, ResizeGrip
 
 __all__ = [
@@ -39,7 +39,7 @@ __all__ = [
     "PackError",
     "ResizeGrip",
     "THEME_PRESETS",
-    "accent_from_pixbuf",
+    "accent_from_image",
     "backup_config",
     "backup_dir",
     "build_card_css",

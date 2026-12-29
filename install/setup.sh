@@ -68,13 +68,13 @@ install_deps() {
 
   if command -v apt-get >/dev/null 2>&1; then
     $sudo apt-get update
-    $sudo apt-get install -y python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-keybinder-3.0
+    $sudo apt-get install -y python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets python3-pil python3-gi gir1.2-glib-2.0
   elif command -v dnf >/dev/null 2>&1; then
-    $sudo dnf install -y python3-gobject python3-cairo gtk3 keybinder3
+    $sudo dnf install -y python3-pyside6 python3-pillow python3-gobject
   elif command -v pacman >/dev/null 2>&1; then
-    $sudo pacman -S --needed --noconfirm python-gobject python-cairo gtk3 libkeybinder3
+    $sudo pacman -S --needed --noconfirm pyside6 python-pillow python-gobject
   else
-    warn "Unsupported package manager. Install these yourself: PyGObject (python3-gi), GTK 3, keybinder3 (optional)."
+    warn "Unsupported package manager. Install these yourself: PySide6, Pillow, PyGObject (optional for MPRIS)."
   fi
 }
 
@@ -123,25 +123,32 @@ PY
 }
 
 install_desktop_entry() {
-  local root apps_dir icon_path
+  local root apps_dir icon_path icons_dir
   root="$(cd "$HERE/.." && pwd)"
   apps_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-  if [ -f "$apps_dir/latster.desktop" ] || [ -f "$root/../latster-launcher/latster.py" ]; then
-    rm -f "$apps_dir/latster-music-widget.desktop"
-    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps_dir" >/dev/null 2>&1 || true
-    return 0
-  fi
+  icons_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
   icon_path="$root/assets/latster_logo.png"
-  mkdir -p "$apps_dir"
+  mkdir -p "$apps_dir" "$icons_dir"
+  if python3 - "$icon_path" "$icons_dir/latster-music-widget.png" <<'PY' 2>/dev/null; then
+import sys
+from PIL import Image
+with Image.open(sys.argv[1]) as im:
+    im.convert("RGBA").resize((256, 256), Image.Resampling.NEAREST).save(sys.argv[2], format="PNG")
+PY
+    :
+  else
+    cp -f "$icon_path" "$icons_dir/latster-music-widget.png"
+  fi
   cat > "$apps_dir/latster-music-widget.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Latster Music Widget
 Comment=Latster desktop music widget settings
-Exec=python3 "$root/latster-music-widget.py" settings
+Exec=python3 "$root/latster-music-widget.py" settings %f
 Icon=$icon_path
 Terminal=false
 Categories=AudioVideo;Utility;
+MimeType=application/x-latster;
 StartupNotify=true
 StartupWMClass=latster-music-widget
 EOF
@@ -180,10 +187,10 @@ if [ "$DO_DEPS" -eq 1 ]; then
 fi
 
 say "Checking"
-if python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' 2>/dev/null; then
-  ok "GTK 3 + PyGObject"
+if python3 -c 'import PySide6.QtWidgets, PIL' 2>/dev/null; then
+  ok "PySide6 + Pillow"
 else
-  warn "PyGObject / GTK 3 not importable. The widget won't start until that's installed."
+  warn "PySide6 / Pillow not importable. The widget won't start until that's installed."
 fi
 
 if [ "$DO_SHORTCUT" -eq 1 ]; then

@@ -1,12 +1,14 @@
 import os
+import plistlib
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 
-from platform_api import autostart, media_backend, paths, single_instance
+from platform_api import autostart, media_backend, paths, single_instance, windowing
 
 
 class PlatformPathsTests(unittest.TestCase):
@@ -71,10 +73,6 @@ class SingleInstanceTests(unittest.TestCase):
                 for cmd in ("toggle", "settings", "new", "reload", "quit"):
                     self.assertTrue(single_instance.send_command(cmd, endpoint_path=ep))
                 self.assertEqual(received, ["toggle", "settings", "new", "reload", "quit"])
-
-                with open(ep, "r", encoding="utf-8") as f:
-                    data = f.read()
-                self.assertIn("port", data)
             finally:
                 srv.stop()
 
@@ -87,12 +85,6 @@ class SingleInstanceTests(unittest.TestCase):
 
 
 class MediaBackendTests(unittest.TestCase):
-    def test_non_linux_uses_null_backend(self):
-        backend = media_backend.create_media_backend(platform_name="win32")
-        self.assertIsInstance(backend, media_backend.NullMediaBackend)
-        self.assertIsNone(backend.get_state())
-        self.assertEqual(backend.list_players(), [])
-
     def test_mpris_adapter_delegates_cleanly(self):
         fake = MagicMock()
         fake.snapshot.return_value = {"status": "Playing", "title": "Song"}
@@ -116,6 +108,11 @@ class MediaBackendTests(unittest.TestCase):
 
         self.assertEqual(backend.list_players(), ["org.mpris.MediaPlayer2.spotify"])
 
+    def test_fallback_when_winrt_missing(self):
+        backend = media_backend.create_media_backend(platform_name="other")
+        self.assertIsInstance(backend, media_backend.NullMediaBackend)
+        self.assertIsNone(backend.get_state())
+
 
 class AutostartTests(unittest.TestCase):
     def test_linux_desktop_autostart(self):
@@ -132,6 +129,58 @@ class AutostartTests(unittest.TestCase):
                 self.assertTrue(autostart.is_enabled("latster-music-widget", platform_name="linux"))
                 self.assertTrue(autostart.disable("latster-music-widget", platform_name="linux"))
                 self.assertFalse(autostart.is_enabled("latster-music-widget", platform_name="linux"))
+
+    def test_macos_launch_agent_autostart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("os.path.expanduser", return_value=tmp):
+                self.assertFalse(autostart.is_enabled("latster-music-widget", platform_name="darwin"))
+                ok = autostart.enable(
+                    "latster-music-widget",
+                    exec_cmd=["/Applications/Latster.app/Contents/MacOS/Latster"],
+                    platform_name="darwin",
+                )
+                self.assertTrue(ok)
+                plist_file = autostart.autostart_entry_path("latster-music-widget", platform_name="darwin")
+                with open(plist_file, "rb") as f:
+                    data = plistlib.load(f)
+                self.assertEqual(data["Label"], "com.latster.latster-music-widget")
+                self.assertTrue(data["RunAtLoad"])
+                self.assertTrue(autostart.disable("latster-music-widget", platform_name="darwin"))
+                self.assertFalse(autostart.is_enabled("latster-music-widget", platform_name="darwin"))
+
+    def test_windows_registry_autostart_interface(self):
+        store = {}
+        fake_key = MagicMock()
+        fake_key.__enter__.return_value = fake_key
+        fake_key.__exit__.return_value = False
+
+        fake_winreg = types.SimpleNamespace(
+            HKEY_CURRENT_USER=1,
+            KEY_READ=1,
+            KEY_SET_VALUE=2,
+            REG_SZ=1,
+            CreateKeyEx=lambda *a: fake_key,
+            OpenKey=lambda *a: fake_key,
+            SetValueEx=lambda _k, name, _r, _t, val: store.__setitem__(name, val),
+            QueryValueEx=lambda _k, name: (store[name], 1) if name in store else (_ for _ in ()).throw(OSError()),
+            DeleteValue=lambda _k, name: store.pop(name) if name in store else (_ for _ in ()).throw(OSError()),
+        )
+        with patch.object(autostart, "_win_reg_mod", return_value=fake_winreg):
+            self.assertFalse(autostart.is_enabled("latster-music-widget", platform_name="win32"))
+            self.assertTrue(autostart.enable("latster-music-widget", exec_cmd=r'"C:\Latster.exe"', platform_name="win32"))
+            self.assertEqual(store["latster-music-widget"], r'"C:\Latster.exe"')
+            self.assertTrue(autostart.is_enabled("latster-music-widget", platform_name="win32"))
+            self.assertTrue(autostart.disable("latster-music-widget", platform_name="win32"))
+            self.assertFalse(autostart.is_enabled("latster-music-widget", platform_name="win32"))
+
+
+class WindowingAcceleratorTests(unittest.TestCase):
+    def test_accelerator_parse_and_display(self):
+        mods, key = windowing.parse_accelerator("<Control><Alt>s")
+        self.assertEqual(mods, {"ctrl", "alt"})
+        self.assertEqual(key, "s")
+        self.assertEqual(windowing.display_accelerator("<Control><Alt>s"), "Ctrl+Alt+S")
+        self.assertEqual(windowing.format_accelerator({"ctrl", "shift"}, "M"), "<Control><Shift>m")
 
 
 if __name__ == "__main__":

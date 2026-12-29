@@ -29,6 +29,12 @@ class PackError(ValueError):
     """Raised when a .latster theme pack fails validation or processing."""
 
 
+def pack_slug(name):
+    """Convert a pack name into a clean lowercase filename slug."""
+    slug = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
+    return slug or "latster-pack"
+
+
 def _validate_zip_member(name):
     """Reject empty, absolute, backslash, or parent-traversing ZIP member paths."""
     if not name or "\x00" in name or "\\" in name or name.startswith("/"):

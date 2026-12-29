@@ -27,10 +27,32 @@ def icon_color_on(a, b):
     return "#0b0f14" if (_luminance(a) + _luminance(b)) / 2 > 0.179 else "#ffffff"
 
 
-def accent_from_pixbuf(pb):
-    from gi.repository import GdkPixbuf
-    px = pb.scale_simple(1, 1, GdkPixbuf.InterpType.HYPER).get_pixels()
-    h, s, v = colorsys.rgb_to_hsv(px[0] / 255, px[1] / 255, px[2] / 255)
+def _extract_rgb(img):
+    """Extract average (r, g, b) bytes from a PIL Image, QImage, QPixmap, or file path."""
+    if img is None:
+        return None
+    if isinstance(img, str):
+        from PIL import Image
+        with Image.open(img) as opened:
+            return opened.convert("RGB").resize((1, 1)).getpixel((0, 0))[:3]
+    if hasattr(img, "convert") and hasattr(img, "resize"):
+        return img.convert("RGB").resize((1, 1)).getpixel((0, 0))[:3]
+    if hasattr(img, "toImage"):
+        img = img.toImage()
+    if hasattr(img, "scaled") and hasattr(img, "pixelColor"):
+        from PySide6.QtCore import Qt
+        tiny = img.scaled(1, 1, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        col = tiny.pixelColor(0, 0)
+        return col.red(), col.green(), col.blue()
+    return None
+
+
+def accent_from_image(img):
+    """Compute a vibrant (accent_start, accent_end) hex pair from an image or QImage."""
+    rgb = _extract_rgb(img)
+    if rgb is None:
+        return None
+    h, s, v = colorsys.rgb_to_hsv(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
     if s < 0.15:
         return None
     a = colorsys.hsv_to_rgb(h, max(s, 0.55), max(v, 0.92))
@@ -39,96 +61,155 @@ def accent_from_pixbuf(pb):
 
 
 def build_card_css(c, accent, ctrl_scale=1.0):
+    """Build Qt Style Sheet (QSS) styling for the frameless card controls and typography."""
     a, b = accent
     t = c["text_color"]
     on_accent = icon_color_on(a, b)
     font = f'font-family: "{c["font_family"]}";' if c["font_family"] else ""
     s = max(0.85, min(1.5, float(ctrl_scale)))
-    pad = max(12, int(round(16 * s)))
     title_px = c["title_size"]
     artist_px = c["artist_size"]
     time_px = max(10, int(round(10 * s)))
     trough_h = max(4, int(round(4 * s)))
     knob = max(12, int(round(12 * s)))
     knob_margin = -max(4, (knob - trough_h) // 2 + 1)
+    knob_rad = knob // 2
     btn_pad_v = max(3, int(round(4 * s)))
     btn_pad_h = max(6, int(round(8 * s)))
     btn_rad = max(12, int(round(14 * s)))
     play_size = max(38, int(round(40 * s)))
     play_rad = play_size // 2
 
-    has_backdrop = c.get("backdrop_opacity", 0.0) > 0.005
-    card_bg = (
-        "background-color: transparent; background-image: none;"
-        if has_backdrop
-        else f"background-color: {rgba(c['card_color'], c['card_opacity'])};\n"
-             "    background-image: linear-gradient(135deg, rgba(255,255,255,0.10), rgba(255,255,255,0.01) 60%);"
-    )
     return f"""
-.latster-root, .latster-root.background {{ background: transparent; background-image: none; }}
-
-.latster-root #card {{
-    {card_bg}
-    border-radius: {c["card_radius"]}px;
-    border: {c["border_width"]}px solid {rgba(c["border_color"], c["border_opacity"])};
-    padding: {pad}px;
+QWidget#latsterRoot {{
+    background: transparent;
 }}
 
-.latster-root #title  {{ color: {t}; font-weight: 800; font-size: {title_px}px; {font} }}
-.latster-root #artist {{ color: {rgba(t, 0.74)}; font-size: {artist_px}px; {font} }}
-.latster-root #time   {{ color: {rgba(t, 0.60)}; font-size: {time_px}px; font-family: monospace; }}
-.latster-root #title, .latster-root #artist, .latster-root #time {{
-    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.60);
+QWidget#card {{
+    background: transparent;
+    border: none;
 }}
 
-.latster-root scale trough {{
-    min-height: {trough_h}px; border: none; border-radius: {trough_h}px;
+QLabel#title {{
+    color: {t};
+    font-weight: 800;
+    font-size: {title_px}px;
+    background: transparent;
+    {font}
+}}
+
+QLabel#artist {{
+    color: {rgba(t, 0.74)};
+    font-size: {artist_px}px;
+    background: transparent;
+    {font}
+}}
+
+QLabel#time {{
+    color: {rgba(t, 0.60)};
+    font-size: {time_px}px;
+    font-family: monospace;
+    background: transparent;
+}}
+
+QSlider {{
+    background: transparent;
+    min-height: {max(16, knob + 4)}px;
+}}
+
+QSlider::groove:horizontal {{
+    height: {trough_h}px;
+    border: none;
+    border-radius: {trough_h // 2}px;
     background: {rgba(t, 0.18)};
 }}
-.latster-root scale highlight {{
-    min-height: {trough_h}px; border: none; border-radius: {trough_h}px;
-    background-image: linear-gradient(to right, {a}, {b});
-}}
-.latster-root scale slider {{
-    min-width: {knob}px; min-height: {knob}px; margin: {knob_margin}px;
-    border: none; border-radius: 50%;
-    background: {t}; box-shadow: 0 1px 8px rgba(0, 0, 0, 0.45);
-    opacity: 0; transition: opacity 150ms ease;
-}}
-.latster-root scale:hover slider {{ opacity: 1; }}
 
-.latster-root button {{
-    background: none; border: none; box-shadow: none; outline: none;
-    color: {rgba(t, 0.92)}; padding: {btn_pad_v}px {btn_pad_h}px; border-radius: {btn_rad}px;
-    transition: all 150ms ease;
+QSlider::sub-page:horizontal {{
+    height: {trough_h}px;
+    border: none;
+    border-radius: {trough_h // 2}px;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {a}, stop:1 {b});
 }}
-.latster-root button:hover  {{ background: {rgba(t, 0.12)}; color: {a}; }}
-.latster-root button:active {{ background: {rgba(t, 0.20)}; }}
-.latster-root button.active-toggle {{ color: {a}; background: {rgba(a, 0.14)}; }}
 
-.latster-root #play {{
-    min-width: {play_size}px; min-height: {play_size}px; padding: 0; border-radius: {play_rad}px;
-    background-image: linear-gradient(135deg, {a}, {b});
-    color: {on_accent}; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+QSlider::add-page:horizontal {{
+    height: {trough_h}px;
+    border: none;
+    border-radius: {trough_h // 2}px;
+    background: {rgba(t, 0.18)};
 }}
-.latster-root #play:hover {{ color: {on_accent}; background-color: transparent; }}
-.latster-root #play:active {{ opacity: 0.85; }}
 
-.latster-root #volicon {{ color: {rgba(t, 0.75)}; }}
-
-.latster-root #close, .latster-root #gear, .latster-root #lock {{
-    min-width: 22px; min-height: 22px; padding: 0; border-radius: 11px;
-    background: {rgba(t, 0.10)}; color: {rgba(t, 0.85)};
-    opacity: 0; transition: opacity 180ms ease, background 150ms ease;
+QSlider::handle:horizontal {{
+    width: {knob}px;
+    height: {knob}px;
+    margin: {knob_margin}px 0;
+    border: none;
+    border-radius: {knob_rad}px;
+    background: transparent;
 }}
-.latster-root.hovering #close, .latster-root.hovering #gear, .latster-root.hovering #lock {{ opacity: 1; }}
-.latster-root #close:hover {{ background: rgba(255, 95, 95, 0.85); color: #ffffff; }}
-.latster-root #gear:hover, .latster-root #lock:hover {{ background: {rgba(t, 0.22)}; }}
-.latster-root #lock.locked {{ color: {a}; opacity: 0.75; }}
 
-.latster-root #resize-grip {{
-    color: {rgba(t, 0.55)};
-    opacity: 0; transition: opacity 180ms ease;
+QSlider:hover::handle:horizontal {{
+    background: {t};
 }}
-.latster-root.hovering #resize-grip {{ opacity: 1; }}
+
+QPushButton {{
+    background: transparent;
+    border: none;
+    color: {rgba(t, 0.92)};
+    padding: {btn_pad_v}px {btn_pad_h}px;
+    border-radius: {btn_rad}px;
+}}
+
+QPushButton:hover {{
+    background: {rgba(t, 0.12)};
+    color: {a};
+}}
+
+QPushButton:pressed {{
+    background: {rgba(t, 0.20)};
+}}
+
+QPushButton[activeToggle="true"] {{
+    color: {a};
+    background: {rgba(a, 0.14)};
+}}
+
+QPushButton#play {{
+    min-width: {play_size}px;
+    max-width: {play_size}px;
+    min-height: {play_size}px;
+    max-height: {play_size}px;
+    padding: 0;
+    border-radius: {play_rad}px;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {a}, stop:1 {b});
+    color: {on_accent};
+}}
+
+QPushButton#play:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {b}, stop:1 {a});
+    color: {on_accent};
+}}
+
+QPushButton#close, QPushButton#gear, QPushButton#lock {{
+    min-width: 22px;
+    max-width: 22px;
+    min-height: 22px;
+    max-height: 22px;
+    padding: 0;
+    border-radius: 11px;
+    background: {rgba(t, 0.12)};
+    color: {rgba(t, 0.85)};
+}}
+
+QPushButton#close:hover {{
+    background: rgba(255, 95, 95, 0.85);
+    color: #ffffff;
+}}
+
+QPushButton#gear:hover, QPushButton#lock:hover {{
+    background: {rgba(t, 0.22)};
+}}
+
+QPushButton#lock[locked="true"] {{
+    color: {a};
+}}
 """

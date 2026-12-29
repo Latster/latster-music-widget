@@ -5,8 +5,6 @@ import subprocess
 import threading
 import time
 
-from gi.repository import Gio, GLib
-
 MPRIS_PREFIX = "org.mpris.MediaPlayer2."
 PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
@@ -137,18 +135,23 @@ def _set_audio_volume(player_label, value):
 
 class MprisClient:
     def __init__(self, on_update):
+        from gi.repository import Gio, GLib
+        self._Gio = Gio
+        self._GLib = GLib
         self._on_update = on_update
+        self._lock = threading.Lock()
         self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self._active_bus_name = None
-        self._subs = []
         self._mpris_vol_supported = {}
         self._initial_mpris_vol = {}
         self._latest_vol_target = {}
-        self._vol_verify_timer = 0
+        self._vol_verify_timer = None
         self._stream_vol_cache = {}
         self._stream_vol_inflight = set()
         self._last_stream_poll = {}
         self._watch_dbus()
+        self._loop = GLib.MainLoop()
+        threading.Thread(target=self._loop.run, daemon=True).start()
 
     def _watch_dbus(self):
         self._bus.signal_subscribe(
@@ -157,7 +160,7 @@ class MprisClient:
             "NameOwnerChanged",
             "/org/freedesktop/DBus",
             None,
-            Gio.DBusSignalFlags.NONE,
+            self._Gio.DBusSignalFlags.NONE,
             self._on_name_owner_changed,
         )
         self._bus.signal_subscribe(
@@ -166,7 +169,7 @@ class MprisClient:
             "PropertiesChanged",
             MPRIS_PATH,
             PLAYER_IFACE,
-            Gio.DBusSignalFlags.NONE,
+            self._Gio.DBusSignalFlags.NONE,
             self._on_props_changed,
         )
 
@@ -185,8 +188,8 @@ class MprisClient:
             "org.freedesktop.DBus",
             "ListNames",
             None,
-            GLib.VariantType("(as)"),
-            Gio.DBusCallFlags.NONE,
+            self._GLib.VariantType("(as)"),
+            self._Gio.DBusCallFlags.NONE,
             1000,
             None,
         )
@@ -199,9 +202,9 @@ class MprisClient:
             MPRIS_PATH,
             PROPS_IFACE,
             "GetAll",
-            GLib.Variant("(s)", (PLAYER_IFACE,)),
-            GLib.VariantType("(a{sv})"),
-            Gio.DBusCallFlags.NONE,
+            self._GLib.Variant("(s)", (PLAYER_IFACE,)),
+            self._GLib.VariantType("(a{sv})"),
+            self._Gio.DBusCallFlags.NONE,
             800,
             None,
         )
@@ -213,9 +216,9 @@ class MprisClient:
             MPRIS_PATH,
             PROPS_IFACE,
             "Get",
-            GLib.Variant("(ss)", (PLAYER_IFACE, prop)),
-            GLib.VariantType("(v)"),
-            Gio.DBusCallFlags.NONE,
+            self._GLib.Variant("(ss)", (PLAYER_IFACE, prop)),
+            self._GLib.VariantType("(v)"),
+            self._Gio.DBusCallFlags.NONE,
             500,
             None,
         )
@@ -278,13 +281,16 @@ class MprisClient:
 
         player_label = self._short_label(bus_name)
         vol = props.get("Volume")
-        if vol is not None and bus_name not in self._initial_mpris_vol:
-            self._initial_mpris_vol[bus_name] = float(vol)
-        if self._mpris_vol_supported.get(bus_name) is False or vol is None:
-            self._refresh_stream_vol_async(player_label)
-            volume = self._stream_vol_cache.get(
+        with self._lock:
+            if vol is not None and bus_name not in self._initial_mpris_vol:
+                self._initial_mpris_vol[bus_name] = float(vol)
+            mpris_supported = self._mpris_vol_supported.get(bus_name)
+            cached_vol = self._stream_vol_cache.get(
                 player_label, float(vol) if vol is not None else None
             )
+        if mpris_supported is False or vol is None:
+            self._refresh_stream_vol_async(player_label)
+            volume = cached_vol
         else:
             volume = float(vol)
         shuffle = props.get("Shuffle")
@@ -307,29 +313,29 @@ class MprisClient:
 
     def _refresh_stream_vol_async(self, player_label):
         now = time.monotonic()
-        if player_label in self._stream_vol_inflight:
-            return
-        if now - self._last_stream_poll.get(player_label, 0.0) < 0.8:
-            return
-        self._stream_vol_inflight.add(player_label)
+        with self._lock:
+            if player_label in self._stream_vol_inflight:
+                return
+            if now - self._last_stream_poll.get(player_label, 0.0) < 0.8:
+                return
+            self._stream_vol_inflight.add(player_label)
 
         def worker():
-            vol = _get_audio_volume(player_label)
-
-            def finish():
-                self._stream_vol_inflight.discard(player_label)
-                self._last_stream_poll[player_label] = time.monotonic()
-                if vol is not None:
-                    self._stream_vol_cache[player_label] = vol
-                return False
-
-            GLib.idle_add(finish)
+            try:
+                vol = _get_audio_volume(player_label)
+            finally:
+                with self._lock:
+                    self._stream_vol_inflight.discard(player_label)
+                    self._last_stream_poll[player_label] = time.monotonic()
+                    if vol is not None:
+                        self._stream_vol_cache[player_label] = vol
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_stream_vol_async(self, player_label, value):
-        self._stream_vol_cache[player_label] = value
-        self._last_stream_poll[player_label] = time.monotonic()
+        with self._lock:
+            self._stream_vol_cache[player_label] = value
+            self._last_stream_poll[player_label] = time.monotonic()
         threading.Thread(
             target=_set_audio_volume, args=(player_label, value), daemon=True
         ).start()
@@ -338,35 +344,47 @@ class MprisClient:
         bus_name = self._active_bus_name
         if not bus_name:
             return
-        self._bus.call(
-            bus_name,
-            MPRIS_PATH,
-            PLAYER_IFACE,
-            method,
-            variant,
-            None,
-            Gio.DBusCallFlags.NONE,
-            1500,
-            None,
-            None,
-        )
+
+        def worker():
+            try:
+                self._bus.call_sync(
+                    bus_name,
+                    MPRIS_PATH,
+                    PLAYER_IFACE,
+                    method,
+                    variant,
+                    None,
+                    self._Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _set_prop_async(self, prop, value_variant):
         bus_name = self._active_bus_name
         if not bus_name:
             return
-        self._bus.call(
-            bus_name,
-            MPRIS_PATH,
-            PROPS_IFACE,
-            "Set",
-            GLib.Variant("(ssv)", (PLAYER_IFACE, prop, value_variant)),
-            None,
-            Gio.DBusCallFlags.NONE,
-            1500,
-            None,
-            None,
-        )
+
+        def worker():
+            try:
+                self._bus.call_sync(
+                    bus_name,
+                    MPRIS_PATH,
+                    PROPS_IFACE,
+                    "Set",
+                    self._GLib.Variant("(ssv)", (PLAYER_IFACE, prop, value_variant)),
+                    None,
+                    self._Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def play_pause(self):
         self._call_async("PlayPause")
@@ -381,63 +399,72 @@ class MprisClient:
         value = max(0.0, min(1.0, float(value)))
         bus_name = self._active_bus_name
         label = player_label or (self._short_label(bus_name) if bus_name else "")
-        if not bus_name or self._mpris_vol_supported.get(bus_name) is False:
+        with self._lock:
+            supported = self._mpris_vol_supported.get(bus_name)
+        if not bus_name or supported is False:
             self._apply_stream_vol_async(label, value)
             return
 
-        self._latest_vol_target[bus_name] = value
+        with self._lock:
+            self._latest_vol_target[bus_name] = value
 
-        def on_set_done(conn, res):
+        def worker():
             try:
-                conn.call_finish(res)
-            except Exception:
-                self._mpris_vol_supported[bus_name] = False
-                self._apply_stream_vol_async(label, self._latest_vol_target.get(bus_name, value))
-                return
-            if self._mpris_vol_supported.get(bus_name) is None:
-                if self._vol_verify_timer:
-                    GLib.source_remove(self._vol_verify_timer)
-                self._vol_verify_timer = GLib.timeout_add(
-                    250, self._verify_mpris_vol, bus_name, label
+                self._bus.call_sync(
+                    bus_name,
+                    MPRIS_PATH,
+                    PROPS_IFACE,
+                    "Set",
+                    self._GLib.Variant("(ssv)", (PLAYER_IFACE, "Volume", self._GLib.Variant("d", value))),
+                    None,
+                    self._Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
                 )
+            except Exception:
+                with self._lock:
+                    self._mpris_vol_supported[bus_name] = False
+                    target = self._latest_vol_target.get(bus_name, value)
+                self._apply_stream_vol_async(label, target)
+                return
 
-        self._bus.call(
-            bus_name,
-            MPRIS_PATH,
-            PROPS_IFACE,
-            "Set",
-            GLib.Variant("(ssv)", (PLAYER_IFACE, "Volume", GLib.Variant("d", value))),
-            None,
-            Gio.DBusCallFlags.NONE,
-            1500,
-            None,
-            on_set_done,
-        )
+            with self._lock:
+                if self._mpris_vol_supported.get(bus_name) is None:
+                    if self._vol_verify_timer is not None:
+                        self._vol_verify_timer.cancel()
+                    t = threading.Timer(0.25, self._verify_mpris_vol, args=(bus_name, label))
+                    t.daemon = True
+                    self._vol_verify_timer = t
+                    t.start()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _verify_mpris_vol(self, bus_name, label):
-        self._vol_verify_timer = 0
-        target = self._latest_vol_target.get(bus_name)
+        with self._lock:
+            self._vol_verify_timer = None
+            target = self._latest_vol_target.get(bus_name)
         if target is None:
-            return False
+            return
         try:
             actual = float(self._get_prop(bus_name, "Volume"))
         except Exception:
             actual = None
         if actual is None or abs(actual - target) > 0.04:
-            self._mpris_vol_supported[bus_name] = False
+            with self._lock:
+                self._mpris_vol_supported[bus_name] = False
             self._apply_stream_vol_async(label, target)
         else:
-            init_v = self._initial_mpris_vol.get(bus_name)
-            if init_v is None or abs(actual - init_v) > 0.04:
-                self._mpris_vol_supported[bus_name] = True
-        return False
+            with self._lock:
+                init_v = self._initial_mpris_vol.get(bus_name)
+                if init_v is None or abs(actual - init_v) > 0.04:
+                    self._mpris_vol_supported[bus_name] = True
 
     def set_position(self, track_id, pos_us):
         path = track_id if (track_id and track_id.startswith("/")) else "/org/mpris/MediaPlayer2/TrackList/NoTrack"
-        self._call_async("SetPosition", GLib.Variant("(ox)", (path, max(0, int(pos_us)))))
+        self._call_async("SetPosition", self._GLib.Variant("(ox)", (path, max(0, int(pos_us)))))
 
     def set_shuffle(self, enabled):
-        self._set_prop_async("Shuffle", GLib.Variant("b", bool(enabled)))
+        self._set_prop_async("Shuffle", self._GLib.Variant("b", bool(enabled)))
 
     def set_loop(self, status):
-        self._set_prop_async("LoopStatus", GLib.Variant("s", str(status)))
+        self._set_prop_async("LoopStatus", self._GLib.Variant("s", str(status)))

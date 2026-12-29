@@ -10,6 +10,21 @@ from .paths import lock_file
 VALID_COMMANDS = ("toggle", "settings", "quit", "new", "reload")
 
 
+def make_qt_dispatcher(callback):
+    """Create a thread-safe Qt Signal dispatcher invoking callback(cmd) on the Qt main thread."""
+    from PySide6.QtCore import QObject, Signal
+
+    class _Bridge(QObject):
+        command_received = Signal(str)
+
+        def __init__(self):
+            super().__init__()
+            self.command_received.connect(callback)
+
+    bridge = _Bridge()
+    return bridge, bridge.command_received.emit
+
+
 def _read_endpoint(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -59,7 +74,7 @@ def send_command(command, app_name="latster-music-widget", timeout=1.0, endpoint
 
 
 class SingleInstanceServer:
-    """Cross-platform localhost TCP single-instance IPC server."""
+    """Cross-platform localhost TCP single-instance IPC server with zero GLib dependency."""
 
     def __init__(self, app_name="latster-music-widget", on_command=None, dispatcher=None, endpoint_path=None):
         self.app_name = app_name
@@ -132,14 +147,10 @@ class SingleInstanceServer:
                 if not hmac.compare_digest(token, self._token) or cmd not in VALID_COMMANDS:
                     conn.sendall(b'{"ok":false}\n')
                     return
-                if self._on_command is not None:
-                    if self._dispatcher is not None:
-                        def _run():
-                            self._on_command(cmd)
-                            return False
-                        self._dispatcher(_run)
-                    else:
-                        self._on_command(cmd)
+                if self._dispatcher is not None:
+                    self._dispatcher(cmd)
+                elif self._on_command is not None:
+                    self._on_command(cmd)
                 conn.sendall(b'{"ok":true}\n')
         except (OSError, ValueError, TypeError):
             return

@@ -62,12 +62,9 @@ ICON_SRC="$ROOT/assets/latster_logo.png"
 ICON_DST="$STAGE/usr/share/icons/hicolor/256x256/apps/$APP_NAME.png"
 if python3 - "$ICON_SRC" "$ICON_DST" <<'PY' 2>/dev/null; then
 import sys
-import gi
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf
-pb = GdkPixbuf.Pixbuf.new_from_file(sys.argv[1])
-scaled = pb.scale_simple(256, 256, GdkPixbuf.InterpType.NEAREST)
-scaled.savev(sys.argv[2], "png", [], [])
+from PIL import Image
+with Image.open(sys.argv[1]) as im:
+    im.convert("RGBA").resize((256, 256), Image.Resampling.NEAREST).save(sys.argv[2], format="PNG")
 PY
   chmod 0644 "$ICON_DST"
 else

@@ -17,6 +17,16 @@ def _macos_plist_path(app_name):
     return os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents", f"com.latster.{app_name}.plist")
 
 
+def _default_exec_parts():
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [sys.executable, os.path.realpath(sys.argv[0])]
+
+
+def _default_exec_cmd():
+    return " ".join(f'"{part}"' for part in _default_exec_parts())
+
+
 def autostart_entry_path(app_name="latster-music-widget", platform_name=None):
     if is_windows(platform_name):
         return f"HKCU\\{WIN_RUN_KEY}\\{app_name}"
@@ -58,8 +68,8 @@ def enable(
     comment="Latster desktop music widget",
     platform_name=None,
 ):
-    cmd = exec_cmd or f'"{sys.executable}" "{os.path.realpath(sys.argv[0])}"'
     if is_windows(platform_name):
+        cmd = exec_cmd if isinstance(exec_cmd, str) else _default_exec_cmd()
         try:
             winreg = _win_reg_mod()
             with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, WIN_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
@@ -71,19 +81,34 @@ def enable(
     if is_macos(platform_name):
         plist_path = _macos_plist_path(app_name)
         os.makedirs(os.path.dirname(plist_path), exist_ok=True)
+        if isinstance(exec_cmd, (list, tuple)):
+            prog_args = list(exec_cmd)
+        elif isinstance(exec_cmd, str) and exec_cmd.strip():
+            prog_args = ["/bin/sh", "-c", exec_cmd]
+        else:
+            prog_args = _default_exec_parts()
         payload = {
             "Label": f"com.latster.{app_name}",
-            "ProgramArguments": cmd if isinstance(cmd, list) else ["/bin/sh", "-c", cmd],
+            "ProgramArguments": prog_args,
             "RunAtLoad": True,
+            "KeepAlive": False,
         }
+        tmp = plist_path + ".tmp"
         try:
-            with open(plist_path, "wb") as f:
+            with open(tmp, "wb") as f:
                 plistlib.dump(payload, f)
+            os.replace(tmp, plist_path)
             return True
         except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
             return False
 
     if is_linux(platform_name):
+        cmd = exec_cmd if isinstance(exec_cmd, str) else _default_exec_cmd()
         path = os.path.join(_linux_autostart_dir(), f"{app_name}.desktop")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         lines = [

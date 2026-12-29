@@ -39,7 +39,7 @@ jobs:
       - name: Install build helpers
         run: |
           sudo apt-get update
-          sudo apt-get install -y dpkg python3-gi gir1.2-gdkpixbuf-2.0
+          sudo apt-get install -y dpkg python3-pil
 
       - name: Build .deb package
         run: |
@@ -59,6 +59,7 @@ jobs:
           sudo apt-get install -y "./$deb"
           test -x /usr/bin/latster-music-widget
           test -f /opt/latster/latster-music-widget/assets/latster_logo.png
+          test -f /opt/latster/latster-music-widget/platform_api/paths.py
           test -f /usr/share/applications/latster-music-widget.desktop
           test -f /usr/share/mime/packages/application-x-latster.xml
           test -f /usr/share/icons/hicolor/256x256/apps/latster-music-widget.png
@@ -83,12 +84,14 @@ jobs:
           assert cfg["card_color"] == "#1a1b26", cfg
           PY
 
-          if [ -d /opt/latster/latster-music-widget/__pycache__ ] || [ -d /opt/latster/latster-music-widget/widget_core/__pycache__ ]; then
+          if [ -d /opt/latster/latster-music-widget/__pycache__ ] || [ -d /opt/latster/latster-music-widget/widget_core/__pycache__ ] || [ -d /opt/latster/latster-music-widget/platform_api/__pycache__ ]; then
             echo "__pycache__ unexpectedly created under /opt/latster/" >&2
             exit 1
           fi
 
       - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: python3 -m unittest discover -s tests -v
 
       - name: Upload .deb to GitHub Release
