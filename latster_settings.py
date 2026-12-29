@@ -8,6 +8,8 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
+from platform_api.paths import asset_path
+from platform_api.windowing import is_wayland_session
 from widget_core.config import PACK_PRESET_KEYS, RANGES, THEME_PRESETS, latest_config_backup
 from widget_core.pack import PackError, export_latster_pack, import_latster_pack, revert_last_pack
 from widget_core.style import hex_rgb, icon_color_on, rgba
@@ -36,7 +38,7 @@ SIZE_PRESETS = [
     ("Large", 640, 640),
 ]
 
-WAYLAND = os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+WAYLAND = is_wayland_session()
 WAYLAND_NOTE = (
     "Wayland: the built-in shortcut only fires while an X11 window has focus. "
     "Bind `latster-music-widget.py toggle` in your desktop keyboard settings to use it everywhere."
@@ -50,11 +52,7 @@ _ROOT_DIR = os.path.dirname(os.path.realpath(__file__))
 
 
 def logo_path():
-    for rel in (os.path.join("assets", "latster_logo.png"), "latster_logo.png"):
-        candidate = os.path.join(_ROOT_DIR, rel)
-        if os.path.isfile(candidate):
-            return candidate
-    return None
+    return asset_path("latster_logo.png", _ROOT_DIR)
 
 
 def load_logo_pixbuf(size=24):
@@ -745,7 +743,9 @@ class SettingsWindow(Gtk.Window):
         w = Gtk.ComboBoxText.new_with_entry()
         w.append_text("auto")
         try:
-            for bus_name in self.app.mpris.list_players():
+            backend = getattr(self.app, "media", None) or getattr(self.app, "mpris", None)
+            players = backend.list_players() if backend is not None else []
+            for bus_name in players:
                 short = bus_name.replace("org.mpris.MediaPlayer2.", "").split(".")[0]
                 if short and short != "auto":
                     w.append_text(short)
@@ -877,6 +877,7 @@ class SettingsWindow(Gtk.Window):
             "ok": "Active — press this combination anytime to show or hide the card.",
             "failed": "Could not register that shortcut (another app probably uses it).",
             "missing": "Install gir1.2-keybinder-3.0 for built-in shortcuts, then restart.",
+            "unsupported": "Built-in global shortcuts are not supported on this platform.",
         }
         self.hotkey_note.set_text(notes.get(self.app.hotkey_status, ""))
 

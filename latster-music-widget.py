@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-import os
-os.environ["GDK_BACKEND"] = "x11"
-
 import argparse
 import atexit
 import base64
 import hashlib
 import math
+import os
 import shutil
-import signal
 import sys
 import tempfile
 import threading
@@ -18,35 +15,23 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
+from platform_api.media_backend import create_media_backend
+from platform_api.paths import cache_dir as platform_cache_dir
+from platform_api.single_instance import SingleInstanceServer, send_command
+from platform_api.windowing import configure_display_backend, install_termination_handlers
 from widget_core.pack import PackError, import_latster_pack
 
 SCRIPT_NAME = os.path.basename(sys.argv[0]) or "latster-music-widget.py"
-PID_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "latster-music-widget.pid")
-
-
-def running_pid():
-    try:
-        with open(PID_FILE) as f:
-            pid = int(f.read().strip())
-        if pid != os.getpid():
-            os.kill(pid, 0)
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                if b"latster-music-widget" in f.read():
-                    return pid
-        return None
-    except (OSError, ValueError):
-        return None
+APP_NAME = "latster-music-widget"
 
 
 def _run_cli_import(pack_path):
     try:
-        res = import_latster_pack(pack_path, app_name="latster-music-widget")
+        res = import_latster_pack(pack_path, app_name=APP_NAME)
     except PackError as exc:
         print(f"{SCRIPT_NAME}: {exc}", file=sys.stderr)
         sys.exit(1)
-    pid = running_pid()
-    if pid:
-        os.kill(pid, signal.SIGHUP)
+    send_command("reload", app_name=APP_NAME)
     m = res["manifest"]
     print(f'Imported "{m["pack_name"]}" by {m["author"]}')
 
@@ -57,18 +42,14 @@ if len(sys.argv) >= 2 and sys.argv[1] == "import":
     _run_cli_import(_imp_parser.parse_args(sys.argv[2:]).pack_path)
     sys.exit(0)
 
+configure_display_backend()
+
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
-try:
-    from gi.repository import GLibUnix
-except ImportError:
-    GLibUnix = None
-
-from latster_mpris import MprisClient
 from latster_settings import SettingsWindow, load_logo_pixbuf
 from widget_core import (
     BaseGlassWidget,
@@ -236,19 +217,19 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.shuffle_btn.set_no_show_all(True)
 
         self.prev_img = Gtk.Image.new_from_icon_name("media-skip-backward-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
-        self.prev_btn = self._button(None, lambda *_: self.mpris.previous())
+        self.prev_btn = self._button(None, lambda *_: self.media.previous())
         self.prev_btn.set_image(self.prev_img)
         self.prev_btn.set_always_show_image(True)
 
         self.play_img = Gtk.Image.new_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
-        self.play_btn = self._button(None, lambda *_: self.mpris.play_pause())
+        self.play_btn = self._button(None, lambda *_: self.media.play_pause())
         self.play_btn.set_image(self.play_img)
         self.play_btn.set_always_show_image(True)
         self.play_btn.set_name("play")
         self.playing = None
 
         self.next_img = Gtk.Image.new_from_icon_name("media-skip-forward-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
-        self.next_btn = self._button(None, lambda *_: self.mpris.next())
+        self.next_btn = self._button(None, lambda *_: self.media.next())
         self.next_btn.set_image(self.next_img)
         self.next_btn.set_always_show_image(True)
 
@@ -289,7 +270,12 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.art_fail_until = 0.0
         self.art_reload_timer = 0
         self._last_loaded_art_size = 0
-        self.cache_dir = tempfile.mkdtemp(prefix="latster-music-")
+        try:
+            cache_base = platform_cache_dir(self.APP_NAME)
+            os.makedirs(cache_base, exist_ok=True)
+            self.cache_dir = tempfile.mkdtemp(prefix="art-", dir=cache_base)
+        except OSError:
+            self.cache_dir = tempfile.mkdtemp(prefix="latster-music-")
         self.length_us = 0
         self.track_id = ""
         self.active_player_label = ""
@@ -305,20 +291,19 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.last_active_mono = time.monotonic()
         self.auto_hidden = False
 
-        self.mpris = MprisClient(self.on_mpris_signal)
+        self.media = create_media_backend(self.on_mpris_signal)
         self.connect("scroll-event", self.on_scroll_volume)
         atexit.register(self.cleanup)
 
         self.apply_config(None)
 
-        for sig, cb in (
-            (signal.SIGUSR1, self.on_sig_toggle),
-            (signal.SIGUSR2, self.on_sig_settings),
-            (signal.SIGHUP, self.on_sig_reload),
-            (signal.SIGTERM, self.on_sig_quit),
-            (signal.SIGINT, self.on_sig_quit),
-        ):
-            self._add_unix_signal(sig, cb)
+        self._ipc = SingleInstanceServer(
+            app_name=self.APP_NAME,
+            on_command=self.on_ipc_command,
+            dispatcher=GLib.idle_add,
+        )
+        self._ipc.start()
+        install_termination_handlers(self.quit, GLib)
 
         self.restart_poll_timer()
         if open_settings:
@@ -623,19 +608,15 @@ class LatsterMusicWidget(BaseGlassWidget):
     def toggle_lock(self, *_):
         self.update_config({"locked": not self.cfg["locked"]})
 
-    @staticmethod
-    def _add_unix_signal(signum, callback):
-        if GLibUnix is not None:
-            try:
-                GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signum, callback, None)
-                return
-            except TypeError:
-                try:
-                    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signum, callback)
-                    return
-                except TypeError:
-                    pass
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, callback)
+    def on_ipc_command(self, cmd):
+        if cmd == "toggle":
+            self.on_sig_toggle()
+        elif cmd == "settings":
+            self.on_sig_settings()
+        elif cmd == "reload":
+            self.on_sig_reload()
+        elif cmd == "quit":
+            self.quit()
 
     def open_settings(self, *_):
         if not self.wanted or self.auto_hidden:
@@ -690,16 +671,14 @@ class LatsterMusicWidget(BaseGlassWidget):
             GLib.source_remove(self.save_source)
             self.save_source = 0
             save_config(self.cfg, self.APP_NAME)
+        self._ipc.stop()
         Gtk.main_quit()
 
     def cleanup(self):
+        ipc = getattr(self, "_ipc", None)
+        if ipc is not None:
+            ipc.stop()
         shutil.rmtree(self.cache_dir, ignore_errors=True)
-        try:
-            with open(PID_FILE) as f:
-                if int(f.read().strip()) == os.getpid():
-                    os.remove(PID_FILE)
-        except (OSError, ValueError):
-            pass
 
     def on_seek(self, _s, _scroll, value):
         value = max(0.0, min(1.0, value))
@@ -714,7 +693,7 @@ class LatsterMusicWidget(BaseGlassWidget):
     def flush_seek(self):
         self.seek_timer = 0
         if self.length_us > 0:
-            self.mpris.set_position(self.track_id, int(self.seek_value * self.length_us))
+            self.media.seek(self.track_id, int(self.seek_value * self.length_us))
             self.seek_hold = time.monotonic() + 1.0
         return False
 
@@ -750,19 +729,19 @@ class LatsterMusicWidget(BaseGlassWidget):
     def flush_vol(self):
         self.vol_timer = 0
         self.vol_hold = time.monotonic() + 2.0
-        self.mpris.set_volume(self.vol_pending, self.active_player_label)
+        self.media.set_volume(self.vol_pending, self.active_player_label)
         return False
 
     def on_toggle_shuffle(self, *_):
         if self.shuffle_state is None:
             return
-        self.mpris.set_shuffle(not self.shuffle_state)
+        self.media.set_shuffle(not self.shuffle_state)
 
     def on_cycle_loop(self, *_):
         order = ("None", "Playlist", "Track")
         cur = self.loop_state if self.loop_state in order else "None"
         nxt = order[(order.index(cur) + 1) % len(order)]
-        self.mpris.set_loop(nxt)
+        self.media.set_loop(nxt)
 
     def set_art(self, url):
         if url and url == self.art_fail_url and time.monotonic() < self.art_fail_until:
@@ -913,7 +892,7 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.set_play_icon(False)
 
     def refresh_player_state(self):
-        snap = self.mpris.snapshot(self.cfg["player"])
+        snap = self.media.get_state(self.cfg["player"])
         now = time.monotonic()
 
         if snap is None:
@@ -1003,27 +982,22 @@ def main():
         return
     if cmd == "settings" and args.pack_path:
         try:
-            import_latster_pack(args.pack_path, app_name="latster-music-widget")
+            import_latster_pack(args.pack_path, app_name=APP_NAME)
         except PackError as exc:
             print(f"{SCRIPT_NAME}: {exc}", file=sys.stderr)
             sys.exit(1)
 
-    pid = running_pid()
-    if pid:
-        if cmd == "settings" and args.pack_path:
-            os.kill(pid, signal.SIGHUP)
-        sig = {"toggle": signal.SIGUSR1, "settings": signal.SIGUSR2, "quit": signal.SIGTERM}.get(cmd)
-        if sig:
-            os.kill(pid, sig)
-        return
     if cmd == "quit":
+        send_command("quit", app_name=APP_NAME)
         return
 
-    try:
-        with open(PID_FILE, "w") as f:
-            f.write(str(os.getpid()))
-    except OSError:
-        pass
+    if cmd == "settings" and args.pack_path:
+        if send_command("reload", app_name=APP_NAME):
+            send_command("settings", app_name=APP_NAME)
+            return
+    elif send_command(cmd or "new", app_name=APP_NAME):
+        return
+
     LatsterMusicWidget(
         force_visible=cmd in ("toggle", "settings"),
         open_settings=(cmd == "settings"),

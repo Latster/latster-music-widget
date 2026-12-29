@@ -5,13 +5,11 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
-try:
-    gi.require_version("Keybinder", "3.0")
-    from gi.repository import Keybinder
-    Keybinder.init()
-except Exception:
-    Keybinder = None
-
+from platform_api.windowing import (
+    HotkeyManager,
+    apply_widget_layer,
+    apply_widget_window_chrome,
+)
 from .config import DEFAULTS, load_config, sanitize, save_config
 
 
@@ -71,6 +69,7 @@ class BaseGlassWidget(Gtk.Window):
         self._cur_h = self.cfg["height"]
         self.bound_hotkey = None
         self.hotkey_status = "off"
+        self._hotkey_mgr = HotkeyManager()
 
         self.set_title(title)
         self.set_decorated(False)
@@ -79,10 +78,8 @@ class BaseGlassWidget(Gtk.Window):
         geom.min_width = min_width
         geom.min_height = min_height
         self.set_geometry_hints(None, geom, Gdk.WindowHints.MIN_SIZE)
-        self.set_skip_taskbar_hint(True)
-        self.set_skip_pager_hint(True)
+        apply_widget_window_chrome(self)
         self.set_app_paintable(True)
-        self.stick()
         self.get_style_context().add_class("latster-root")
 
         self.add_events(
@@ -244,11 +241,7 @@ class BaseGlassWidget(Gtk.Window):
         return False
 
     def apply_window_hints(self):
-        layer = self.cfg["layer"]
-        self.set_keep_above(layer == "above")
-        self.set_keep_below(layer == "below")
-        self.set_accept_focus(False)
-        self.set_focus_on_map(False)
+        apply_widget_layer(self, self.cfg["layer"])
 
     def monitor_workarea(self):
         display = Gdk.Display.get_default()
@@ -318,28 +311,12 @@ class BaseGlassWidget(Gtk.Window):
         return False
 
     def suspend_hotkey(self):
-        if self.bound_hotkey and Keybinder is not None:
-            try:
-                Keybinder.unbind(self.bound_hotkey)
-            except Exception:
-                pass
+        self._hotkey_mgr.unbind()
         self.bound_hotkey = None
 
     def apply_hotkey(self):
-        self.suspend_hotkey()
-        key = self.cfg["hotkey"]
-        if not key:
-            self.hotkey_status = "off"
-        elif Keybinder is None:
-            self.hotkey_status = "missing"
-        else:
-            try:
-                ok = bool(Keybinder.bind(key, self.on_hotkey))
-            except Exception:
-                ok = False
-            if ok:
-                self.bound_hotkey = key
-            self.hotkey_status = "ok" if ok else "failed"
+        self.hotkey_status = self._hotkey_mgr.bind(self.cfg["hotkey"], self.on_hotkey)
+        self.bound_hotkey = self._hotkey_mgr.bound_key
 
     def on_hotkey(self, *_):
         self.set_wanted((not self.wanted) or self.auto_hidden)

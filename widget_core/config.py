@@ -3,6 +3,8 @@ import json
 import os
 import re
 
+from platform_api.paths import backup_dir as _platform_backup_dir, config_file as _platform_config_file
+
 POSITIONS = ("fixed", "top-left", "top-right", "bottom-left", "bottom-right", "center")
 LAYERS = ("normal", "above", "below")
 LAYOUT_MODES = ("auto", "horizontal", "vertical")
@@ -194,8 +196,7 @@ _HOTKEY = re.compile(r"^(<[A-Za-z0-9_]+>)*[A-Za-z0-9_]+$")
 
 
 def config_path(app_name="latster-music-widget"):
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    return os.path.join(base, app_name, "config.json")
+    return _platform_config_file(app_name)
 
 
 def sanitize(raw):
@@ -267,7 +268,7 @@ def save_config(cfg, app_name="latster-music-widget"):
 
 
 def backup_dir(app_name="latster-music-widget"):
-    return os.path.join(os.path.dirname(config_path(app_name)), "backups")
+    return _platform_backup_dir(app_name)
 
 
 def backup_config(cfg, app_name="latster-music-widget", keep=20):

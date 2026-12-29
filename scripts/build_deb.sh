@@ -28,6 +28,7 @@ APP_DIR="$STAGE/opt/latster/$APP_NAME"
 install -d -m 0755 \
   "$STAGE/DEBIAN" \
   "$APP_DIR/widget_core" \
+  "$APP_DIR/platform_api" \
   "$APP_DIR/assets" \
   "$STAGE/usr/bin" \
   "$STAGE/usr/share/applications" \
@@ -39,6 +40,9 @@ install -m 0644 "$ROOT/latster_settings.py" "$APP_DIR/latster_settings.py"
 install -m 0644 "$ROOT/latster_mpris.py" "$APP_DIR/latster_mpris.py"
 for py in "$ROOT"/widget_core/*.py; do
   install -m 0644 "$py" "$APP_DIR/widget_core/$(basename "$py")"
+done
+for py in "$ROOT"/platform_api/*.py; do
+  install -m 0644 "$py" "$APP_DIR/platform_api/$(basename "$py")"
 done
 for asset in "$ROOT"/assets/*; do
   [ -f "$asset" ] && install -m 0644 "$asset" "$APP_DIR/assets/$(basename "$asset")"

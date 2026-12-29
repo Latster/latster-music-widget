@@ -1,0 +1,138 @@
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+from platform_api import autostart, media_backend, paths, single_instance
+
+
+class PlatformPathsTests(unittest.TestCase):
+    def test_linux_xdg_paths(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XDG_CONFIG_HOME": "/tmp/xdg_cfg",
+                "XDG_DATA_HOME": "/tmp/xdg_data",
+                "XDG_CACHE_HOME": "/tmp/xdg_cache",
+                "XDG_RUNTIME_DIR": "/tmp/xdg_run",
+            },
+        ):
+            self.assertEqual(
+                paths.config_file("latster-music-widget", platform_name="linux"),
+                "/tmp/xdg_cfg/latster-music-widget/config.json",
+            )
+            self.assertEqual(
+                paths.data_dir("latster-music-widget", platform_name="linux"),
+                "/tmp/xdg_data/latster/latster-music-widget",
+            )
+            self.assertEqual(
+                paths.cache_dir("latster-music-widget", platform_name="linux"),
+                "/tmp/xdg_cache/latster-music-widget",
+            )
+            self.assertEqual(
+                paths.lock_file("latster-music-widget", platform_name="linux"),
+                "/tmp/xdg_run/latster-music-widget.ipc.json",
+            )
+
+    def test_windows_paths(self):
+        with patch.dict(
+            os.environ,
+            {"APPDATA": r"C:\Users\Alice\AppData\Roaming", "LOCALAPPDATA": r"C:\Users\Alice\AppData\Local"},
+        ):
+            cfg = paths.config_file("latster-music-widget", platform_name="win32")
+            cache = paths.cache_dir("latster-music-widget", platform_name="win32")
+            lock = paths.lock_file("latster-music-widget", platform_name="win32")
+            self.assertTrue("Latster" in cfg and "config.json" in cfg)
+            self.assertTrue("Latster" in cache and "Cache" in cache)
+            self.assertTrue("Latster" in lock and lock.endswith(".ipc.json"))
+
+    def test_macos_paths(self):
+        with patch("os.path.expanduser", return_value="/Users/alice"):
+            cfg = paths.config_file("latster-music-widget", platform_name="darwin")
+            cache = paths.cache_dir("latster-music-widget", platform_name="darwin")
+            self.assertEqual(cfg, "/Users/alice/Library/Application Support/Latster/latster-music-widget/config.json")
+            self.assertEqual(cache, "/Users/alice/Library/Caches/Latster/latster-music-widget")
+
+
+class SingleInstanceTests(unittest.TestCase):
+    def test_round_trip_commands_and_stale_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ep = os.path.join(tmp, "app.ipc.json")
+            received = []
+            srv = single_instance.SingleInstanceServer(
+                on_command=received.append,
+                endpoint_path=ep,
+            )
+            srv.start()
+            try:
+                for cmd in ("toggle", "settings", "new", "reload", "quit"):
+                    self.assertTrue(single_instance.send_command(cmd, endpoint_path=ep))
+                self.assertEqual(received, ["toggle", "settings", "new", "reload", "quit"])
+
+                with open(ep, "r", encoding="utf-8") as f:
+                    data = f.read()
+                self.assertIn("port", data)
+            finally:
+                srv.stop()
+
+            self.assertFalse(os.path.exists(ep))
+
+            with open(ep, "w", encoding="utf-8") as f:
+                f.write('{"pid": 999999, "host": "127.0.0.1", "port": 1, "token": "abc"}\n')
+            self.assertFalse(single_instance.send_command("toggle", timeout=0.3, endpoint_path=ep))
+            self.assertFalse(os.path.exists(ep))
+
+
+class MediaBackendTests(unittest.TestCase):
+    def test_non_linux_uses_null_backend(self):
+        backend = media_backend.create_media_backend(platform_name="win32")
+        self.assertIsInstance(backend, media_backend.NullMediaBackend)
+        self.assertIsNone(backend.get_state())
+        self.assertEqual(backend.list_players(), [])
+
+    def test_mpris_adapter_delegates_cleanly(self):
+        fake = MagicMock()
+        fake.snapshot.return_value = {"status": "Playing", "title": "Song"}
+        fake.list_players.return_value = ["org.mpris.MediaPlayer2.spotify"]
+        backend = media_backend.MprisMediaBackend(client=fake)
+
+        self.assertEqual(backend.get_state("spotify"), {"status": "Playing", "title": "Song"})
+        fake.snapshot.assert_called_once_with("spotify")
+
+        backend.play_pause()
+        fake.play_pause.assert_called_once_with()
+
+        backend.next()
+        fake.next.assert_called_once_with()
+
+        backend.previous()
+        fake.previous.assert_called_once_with()
+
+        backend.seek("/track/1", 123456)
+        fake.set_position.assert_called_once_with("/track/1", 123456)
+
+        self.assertEqual(backend.list_players(), ["org.mpris.MediaPlayer2.spotify"])
+
+
+class AutostartTests(unittest.TestCase):
+    def test_linux_desktop_autostart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+                self.assertFalse(autostart.is_enabled("latster-music-widget", platform_name="linux"))
+                ok = autostart.enable(
+                    "latster-music-widget",
+                    exec_cmd="/usr/bin/latster-music-widget",
+                    icon_path="latster-music-widget",
+                    platform_name="linux",
+                )
+                self.assertTrue(ok)
+                self.assertTrue(autostart.is_enabled("latster-music-widget", platform_name="linux"))
+                self.assertTrue(autostart.disable("latster-music-widget", platform_name="linux"))
+                self.assertFalse(autostart.is_enabled("latster-music-widget", platform_name="linux"))
+
+
+if __name__ == "__main__":
+    unittest.main()
