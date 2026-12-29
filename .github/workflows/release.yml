@@ -161,18 +161,28 @@ jobs:
           $ErrorActionPreference = "Stop"
           $exe = "dist\latster-music-widget\latster-music-widget.exe"
           if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
-          $pHelp = Start-Process -FilePath $exe -ArgumentList @("--help") -Wait -NoNewWindow -PassThru
-          if ($pHelp.ExitCode -ne 0) { throw "--help exited with $($pHelp.ExitCode)" }
 
           $tmpRoot = Join-Path $env:RUNNER_TEMP "latster-win-smoke"
           New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+
+          $helpOut = Join-Path $tmpRoot "help.out.txt"
+          $helpErr = Join-Path $tmpRoot "help.err.txt"
+          $pHelp = Start-Process -FilePath $exe -ArgumentList @("--help") -Wait -PassThru -RedirectStandardOutput $helpOut -RedirectStandardError $helpErr
+          if (Test-Path $helpOut) { Get-Content $helpOut }
+          if (Test-Path $helpErr) { Get-Content $helpErr }
+          if ($pHelp.ExitCode -ne 0) { throw "--help exited with $($pHelp.ExitCode)" }
+
           $packFile = Join-Path $tmpRoot "smoke.latster"
           python -c "import sys; from widget_core.config import DEFAULTS; from widget_core.pack import export_latster_pack; export_latster_pack(sys.argv[1], {**DEFAULTS, 'width': 512, 'card_color': '#1a1b26'}, pack_name='Smoke Pack', author='CI')" "$packFile"
           if ($LASTEXITCODE -ne 0) { throw "Failed to create smoke pack" }
 
           $env:APPDATA = $tmpRoot
           $env:LOCALAPPDATA = $tmpRoot
-          $pImport = Start-Process -FilePath $exe -ArgumentList @("import", "`"$packFile`"") -Wait -NoNewWindow -PassThru
+          $impOut = Join-Path $tmpRoot "import.out.txt"
+          $impErr = Join-Path $tmpRoot "import.err.txt"
+          $pImport = Start-Process -FilePath $exe -ArgumentList @("import", $packFile) -Wait -PassThru -RedirectStandardOutput $impOut -RedirectStandardError $impErr
+          if (Test-Path $impOut) { Get-Content $impOut }
+          if (Test-Path $impErr) { Get-Content $impErr }
           if ($pImport.ExitCode -ne 0) { throw "import exited with $($pImport.ExitCode)" }
 
           python -c "import json, os, sys; cfg = json.load(open(os.path.join(sys.argv[1], 'Latster', 'latster-music-widget', 'config.json'), encoding='utf-8')); assert cfg['width'] == 512 and cfg['card_color'] == '#1a1b26', cfg" "$tmpRoot"

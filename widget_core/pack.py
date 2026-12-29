@@ -172,6 +172,7 @@ def import_latster_pack(pack_path, current_cfg=None, app_name="latster-music-wid
         with zipfile.ZipFile(pack_path, "r") as zf:
             infos = zf.infolist()
             for info in infos:
+                _validate_zip_member(getattr(info, "orig_filename", info.filename))
                 _validate_zip_member(info.filename)
 
             manifest = validate_manifest(_read_zip_json(zf, PACK_MANIFEST_MEMBER, MAX_MANIFEST_BYTES))

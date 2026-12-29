@@ -16,6 +16,17 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
+
+def _ensure_stdio():
+    """Ensure stdout/stderr are writable when frozen GUI builds run without a console."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+_ensure_stdio()
+
 from platform_api.media_backend import create_media_backend
 from platform_api.paths import cache_dir as platform_cache_dir
 from platform_api.single_instance import (
