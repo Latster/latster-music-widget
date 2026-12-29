@@ -18,6 +18,45 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
+from widget_core.pack import PackError, import_latster_pack
+
+SCRIPT_NAME = os.path.basename(sys.argv[0]) or "latster-music-widget.py"
+PID_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "latster-music-widget.pid")
+
+
+def running_pid():
+    try:
+        with open(PID_FILE) as f:
+            pid = int(f.read().strip())
+        if pid != os.getpid():
+            os.kill(pid, 0)
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if b"latster-music-widget" in f.read():
+                    return pid
+        return None
+    except (OSError, ValueError):
+        return None
+
+
+def _run_cli_import(pack_path):
+    try:
+        res = import_latster_pack(pack_path, app_name="latster-music-widget")
+    except PackError as exc:
+        print(f"{SCRIPT_NAME}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    pid = running_pid()
+    if pid:
+        os.kill(pid, signal.SIGHUP)
+    m = res["manifest"]
+    print(f'Imported "{m["pack_name"]}" by {m["author"]}')
+
+
+if len(sys.argv) >= 2 and sys.argv[1] == "import":
+    _imp_parser = argparse.ArgumentParser(prog=f"{SCRIPT_NAME} import")
+    _imp_parser.add_argument("pack_path", help="Path to a .latster pack")
+    _run_cli_import(_imp_parser.parse_args(sys.argv[2:]).pack_path)
+    sys.exit(0)
+
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
@@ -37,11 +76,9 @@ from widget_core import (
     accent_from_pixbuf,
     build_card_css,
     hex_rgb,
+    load_config,
 )
 from widget_core.config import save_config
-
-SCRIPT_NAME = os.path.basename(sys.argv[0]) or "latster-music-widget.py"
-PID_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "latster-music-widget.pid")
 
 MAX_ART_BYTES = 8 * 1024 * 1024
 ART_RETRY_SECONDS = 10
@@ -110,6 +147,8 @@ class Art(Gtk.DrawingArea):
 
 class LatsterMusicWidget(BaseGlassWidget):
     def __init__(self, force_visible=False, open_settings=False):
+        GLib.set_prgname("latster-music-widget")
+        GLib.set_application_name("Latster Music Widget")
         super().__init__(
             title="Latster Music",
             app_name="latster-music-widget",
@@ -117,7 +156,6 @@ class LatsterMusicWidget(BaseGlassWidget):
             min_height=110,
             force_visible=force_visible,
         )
-        self.set_wmclass("latster-music-widget", "Latster Music Widget")
         logo_icon = load_logo_pixbuf(48)
         if logo_icon is not None:
             self.set_icon(logo_icon)
@@ -276,6 +314,7 @@ class LatsterMusicWidget(BaseGlassWidget):
         for sig, cb in (
             (signal.SIGUSR1, self.on_sig_toggle),
             (signal.SIGUSR2, self.on_sig_settings),
+            (signal.SIGHUP, self.on_sig_reload),
             (signal.SIGTERM, self.on_sig_quit),
             (signal.SIGINT, self.on_sig_quit),
         ):
@@ -380,6 +419,7 @@ class LatsterMusicWidget(BaseGlassWidget):
     def on_config_updated(self, _changed):
         if self.settings_win is not None:
             self.settings_win.sync_from_config()
+            self.settings_win.refresh_style()
 
     def apply_config(self, changed):
         c = self.cfg
@@ -630,6 +670,15 @@ class LatsterMusicWidget(BaseGlassWidget):
 
     def on_sig_settings(self, *_):
         self.open_settings()
+        return True
+
+    def on_sig_reload(self, *_):
+        if self.save_source:
+            GLib.source_remove(self.save_source)
+            self.save_source = 0
+        self.cfg = load_config(self.APP_NAME)
+        self.apply_config(None)
+        self.on_config_updated(None)
         return True
 
     def on_sig_quit(self, *_):
@@ -934,32 +983,35 @@ class LatsterMusicWidget(BaseGlassWidget):
             l_ctx.remove_class("active-toggle")
 
 
-def running_pid():
-    try:
-        with open(PID_FILE) as f:
-            pid = int(f.read().strip())
-        if pid != os.getpid():
-            os.kill(pid, 0)
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                if b"latster-music-widget" in f.read():
-                    return pid
-        return None
-    except (OSError, ValueError):
-        return None
-
-
 def main():
     parser = argparse.ArgumentParser(description="Latster Music Widget")
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["toggle", "settings", "quit"],
-        help="toggle: show/hide the card; settings: open settings; quit: stop the widget",
+        choices=["toggle", "settings", "quit", "import"],
+        help="toggle: show/hide; settings: open settings; quit: stop widget; import: apply a .latster pack",
     )
-    cmd = parser.parse_args().command
+    parser.add_argument("pack_path", nargs="?", help="Path to a .latster pack (with import or settings)")
+    args = parser.parse_args()
+    cmd = args.command
+    if cmd not in ("import", "settings") and args.pack_path is not None:
+        parser.error(f"unexpected argument: {args.pack_path}")
+    if cmd == "import":
+        if not args.pack_path:
+            parser.error("import requires a .latster pack path")
+        _run_cli_import(args.pack_path)
+        return
+    if cmd == "settings" and args.pack_path:
+        try:
+            import_latster_pack(args.pack_path, app_name="latster-music-widget")
+        except PackError as exc:
+            print(f"{SCRIPT_NAME}: {exc}", file=sys.stderr)
+            sys.exit(1)
 
     pid = running_pid()
     if pid:
+        if cmd == "settings" and args.pack_path:
+            os.kill(pid, signal.SIGHUP)
         sig = {"toggle": signal.SIGUSR1, "settings": signal.SIGUSR2, "quit": signal.SIGTERM}.get(cmd)
         if sig:
             os.kill(pid, sig)

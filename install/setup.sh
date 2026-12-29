@@ -126,6 +126,11 @@ install_desktop_entry() {
   local root apps_dir icon_path
   root="$(cd "$HERE/.." && pwd)"
   apps_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  if [ -f "$apps_dir/latster.desktop" ] || [ -f "$root/../latster-launcher/latster.py" ]; then
+    rm -f "$apps_dir/latster-music-widget.desktop"
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps_dir" >/dev/null 2>&1 || true
+    return 0
+  fi
   icon_path="$root/assets/latster_logo.png"
   mkdir -p "$apps_dir"
   cat > "$apps_dir/latster-music-widget.desktop" <<EOF

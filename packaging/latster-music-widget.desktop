@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Latster Music Widget
+Comment=Resizable glass desktop music widget for Linux
+Exec=/usr/bin/latster-music-widget settings %f
+Icon=latster-music-widget
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+MimeType=application/x-latster;
+StartupNotify=true
+StartupWMClass=latster-music-widget

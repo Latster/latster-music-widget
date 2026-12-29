@@ -1,13 +1,15 @@
 import math
 import os
 import sys
+import webbrowser
 
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
-from widget_core.config import RANGES, THEME_PRESETS
+from widget_core.config import PACK_PRESET_KEYS, RANGES, THEME_PRESETS, latest_config_backup
+from widget_core.pack import PackError, export_latster_pack, import_latster_pack, revert_last_pack
 from widget_core.style import hex_rgb, icon_color_on, rgba
 
 POSITION_OPTIONS = [
@@ -235,6 +237,8 @@ def _preset_dot(key, preset):
 
 class SettingsWindow(Gtk.Window):
     def __init__(self, app):
+        GLib.set_prgname("latster-music-widget")
+        GLib.set_application_name("Latster Music Widget")
         super().__init__(title="Latster — Music Widget")
         self.app = app
         self._syncing = False
@@ -243,7 +247,6 @@ class SettingsWindow(Gtk.Window):
 
         self.set_default_size(680, 560)
         self.set_position(Gtk.WindowPosition.CENTER)
-        self.set_wmclass("latster-music-widget", "Latster Music Widget")
         win_icon = load_logo_pixbuf(48)
         if win_icon is not None:
             self.set_icon(win_icon)
@@ -372,10 +375,175 @@ class SettingsWindow(Gtk.Window):
         self.sync_from_config()
         self.refresh_style()
 
+    def _theme_packs_row(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        top.set_halign(Gtk.Align.END)
+
+        import_btn = Gtk.Button(label="Import .latster Pack")
+        import_btn.get_style_context().add_class("preset-btn")
+        import_btn.connect("clicked", self.on_import_pack)
+
+        export_btn = Gtk.Button(label="Export .latster Pack")
+        export_btn.get_style_context().add_class("preset-btn")
+        export_btn.connect("clicked", self.on_export_pack)
+
+        top.pack_start(import_btn, False, False, 0)
+        top.pack_start(export_btn, False, False, 0)
+
+        self.revert_pack_btn = Gtk.Button(label="Revert Last Pack")
+        self.revert_pack_btn.get_style_context().add_class("preset-btn")
+        self.revert_pack_btn.set_halign(Gtk.Align.END)
+        self.revert_pack_btn.connect("clicked", self.on_revert_pack)
+
+        outer.pack_start(top, False, False, 0)
+        outer.pack_start(self.revert_pack_btn, False, False, 0)
+        return outer
+
+    def refresh_pack_ui(self):
+        self.revert_pack_btn.set_sensitive(latest_config_backup(self.app.APP_NAME) is not None)
+
+    def _show_pack_error(self, title, message):
+        self.pack_note.set_text(message)
+        dlg = Gtk.MessageDialog(
+            transient_for=self,
+            flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK,
+            text=title,
+        )
+        dlg.format_secondary_text(message)
+        try:
+            dlg.run()
+        finally:
+            dlg.destroy()
+
+    def on_export_pack(self, *_):
+        dlg = Gtk.FileChooserDialog(
+            title="Export .latster Pack",
+            parent=self,
+            action=Gtk.FileChooserAction.SAVE,
+        )
+        dlg.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            "Export", Gtk.ResponseType.OK,
+        )
+        dlg.set_do_overwrite_confirmation(True)
+        dlg.set_current_name("my-theme.latster")
+
+        flt = Gtk.FileFilter()
+        flt.set_name("Latster theme packs (*.latster)")
+        flt.add_pattern("*.latster")
+        dlg.add_filter(flt)
+
+        extra = Gtk.Grid(column_spacing=10, row_spacing=6, margin_top=6)
+        name_entry = Gtk.Entry()
+        name_entry.set_text("My Latster Theme")
+        name_entry.set_hexpand(True)
+        author_entry = Gtk.Entry()
+        author_entry.set_text(os.environ.get("USER") or "Anonymous")
+        author_entry.set_hexpand(True)
+        extra.attach(Gtk.Label(label="Pack name:", xalign=0), 0, 0, 1, 1)
+        extra.attach(name_entry, 1, 0, 1, 1)
+        extra.attach(Gtk.Label(label="Author:", xalign=0), 0, 1, 1, 1)
+        extra.attach(author_entry, 1, 1, 1, 1)
+        extra.show_all()
+        dlg.set_extra_widget(extra)
+
+        try:
+            if dlg.run() != Gtk.ResponseType.OK:
+                return
+            path = dlg.get_filename()
+            if not path:
+                return
+            if not path.lower().endswith(".latster"):
+                path += ".latster"
+            stem = os.path.splitext(os.path.basename(path))[0]
+            pack_name = name_entry.get_text().strip() or stem
+            author = author_entry.get_text().strip() or "Anonymous"
+        finally:
+            dlg.destroy()
+
+        try:
+            res = export_latster_pack(path, self.app.cfg, pack_name=pack_name, author=author)
+        except (PackError, OSError) as exc:
+            self._show_pack_error("Could not export theme pack", str(exc))
+            return
+        m = res["manifest"]
+        self.pack_note.set_text(f'Exported "{m["pack_name"]}" to {os.path.basename(path)}.')
+
+    def on_import_pack(self, *_):
+        dlg = Gtk.FileChooserDialog(
+            title="Import .latster Pack",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            "Import", Gtk.ResponseType.OK,
+        )
+        flt = Gtk.FileFilter()
+        flt.set_name("Latster theme packs (*.latster, *.zip)")
+        flt.add_pattern("*.latster")
+        flt.add_pattern("*.zip")
+        dlg.add_filter(flt)
+        all_flt = Gtk.FileFilter()
+        all_flt.set_name("All files")
+        all_flt.add_pattern("*")
+        dlg.add_filter(all_flt)
+
+        try:
+            if dlg.run() != Gtk.ResponseType.OK:
+                return
+            path = dlg.get_filename()
+        finally:
+            dlg.destroy()
+        if not path:
+            return
+
+        try:
+            res = import_latster_pack(
+                path,
+                current_cfg=self.app.cfg,
+                app_name=self.app.APP_NAME,
+                backup=True,
+                save=True,
+            )
+        except (PackError, OSError) as exc:
+            self._show_pack_error("Could not import theme pack", str(exc))
+            return
+
+        preset_updates = {k: res["config"][k] for k in PACK_PRESET_KEYS}
+        self.app.update_config(preset_updates)
+        self.app.refresh_style()
+        self.sync_from_config()
+        self.refresh_style()
+        m = res["manifest"]
+        self.pack_note.set_text(f'Applied "{m["pack_name"]}" by {m["author"]}.')
+
+    def on_revert_pack(self, *_):
+        try:
+            restored = revert_last_pack(app_name=self.app.APP_NAME, save=True)
+        except (PackError, OSError) as exc:
+            self._show_pack_error("Could not revert theme pack", str(exc))
+            return
+        self.app.update_config(restored)
+        self.app.refresh_style()
+        self.sync_from_config()
+        self.refresh_style()
+        self.pack_note.set_text("Reverted to previous configuration.")
+
     def _style_page(self):
+        self.pack_note = Gtk.Label(xalign=0, hexpand=True)
+        self.pack_note.set_line_wrap(True)
+        self.pack_note.get_style_context().add_class("dim-label")
+        self._syncers.append(self.refresh_pack_ui)
         return self._page([
             "Themes",
             ("Theme presets", self._presets_row()),
+            ("Theme packs (.latster)", self._theme_packs_row(),
+             "Export or import styles and layout without overwriting player or hotkeys"),
+            (None, self.pack_note),
             ("Match accent to album art", self._switch("adapt_to_art"),
              "Tint controls with each cover's dominant color"),
             "Glass & Backdrop",
@@ -481,7 +649,29 @@ class SettingsWindow(Gtk.Window):
 
         outer.pack_start(title, False, False, 0)
         outer.pack_start(body, False, False, 0)
+
+        more_lbl = Gtk.Label(label="MORE FROM LATSTER")
+        more_lbl.get_style_context().add_class("group-title")
+        more_lbl.set_halign(Gtk.Align.CENTER)
+        more_lbl.set_margin_top(10)
+
+        link_btn = Gtk.Button(label="Latster Media Displayer on GitHub →")
+        link_btn.set_halign(Gtk.Align.CENTER)
+        link_btn.set_tooltip_text("https://github.com/Latster/latster-media-displayer")
+        link_btn.connect(
+            "clicked",
+            lambda *_: self._open_url("https://github.com/Latster/latster-media-displayer"),
+        )
+
+        outer.pack_start(more_lbl, False, False, 0)
+        outer.pack_start(link_btn, False, False, 0)
         return outer
+
+    def _open_url(self, url):
+        try:
+            Gtk.show_uri_on_window(self, url, Gdk.CURRENT_TIME)
+        except Exception:
+            webbrowser.open(url)
 
     def _push(self, key, value):
         if self._syncing:

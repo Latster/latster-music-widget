@@ -1,0 +1,99 @@
+name: Build and Release .deb
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Package version (defaults to tag or 0.1.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Determine package version
+        id: meta
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            ver="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="0.1.0"
+          fi
+          ver="${ver#v}"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build helpers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg python3-gi gir1.2-gdkpixbuf-2.0
+
+      - name: Build .deb package
+        run: |
+          chmod +x scripts/build_deb.sh
+          bash scripts/build_deb.sh "${{ steps.meta.outputs.version }}"
+
+      - name: Verify .deb metadata and contents
+        run: |
+          deb="latster-music-widget_${{ steps.meta.outputs.version }}_all.deb"
+          test -f "$deb"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+
+      - name: Smoke test apt-get install and CLI import
+        run: |
+          deb="latster-music-widget_${{ steps.meta.outputs.version }}_all.deb"
+          sudo apt-get install -y "./$deb"
+          test -x /usr/bin/latster-music-widget
+          test -f /opt/latster/latster-music-widget/assets/latster_logo.png
+          test -f /usr/share/applications/latster-music-widget.desktop
+          test -f /usr/share/mime/packages/application-x-latster.xml
+          test -f /usr/share/icons/hicolor/256x256/apps/latster-music-widget.png
+
+          python3 - <<'PY'
+          from widget_core.config import DEFAULTS
+          from widget_core.pack import export_latster_pack
+          export_latster_pack(
+              "/tmp/smoke.latster",
+              {**DEFAULTS, "width": 512, "card_color": "#1a1b26"},
+              pack_name="Smoke Pack",
+              author="CI",
+          )
+          PY
+
+          XDG_CONFIG_HOME=/tmp/latster-smoke-cfg latster-music-widget import /tmp/smoke.latster
+          python3 - <<'PY'
+          import json
+          with open("/tmp/latster-smoke-cfg/latster-music-widget/config.json", encoding="utf-8") as f:
+              cfg = json.load(f)
+          assert cfg["width"] == 512, cfg
+          assert cfg["card_color"] == "#1a1b26", cfg
+          PY
+
+          if [ -d /opt/latster/latster-music-widget/__pycache__ ] || [ -d /opt/latster/latster-music-widget/widget_core/__pycache__ ]; then
+            echo "__pycache__ unexpectedly created under /opt/latster/" >&2
+            exit 1
+          fi
+
+      - name: Upload .deb to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: latster-music-widget_${{ steps.meta.outputs.version }}_all.deb
+          generate_release_notes: true

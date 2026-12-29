@@ -1,3 +1,4 @@
+from datetime import datetime
 import json
 import os
 import re
@@ -5,6 +6,45 @@ import re
 POSITIONS = ("fixed", "top-left", "top-right", "bottom-left", "bottom-right", "center")
 LAYERS = ("normal", "above", "below")
 LAYOUT_MODES = ("auto", "horizontal", "vertical")
+
+PACK_PRESET_KEYS = (
+    "width",
+    "height",
+    "art_scale",
+    "art_radius",
+    "card_radius",
+    "show_art",
+    "show_time",
+    "show_volume",
+    "show_extra_controls",
+    "layout_mode",
+    "position_mode",
+    "pos_x",
+    "pos_y",
+    "margin",
+    "layer",
+    "card_color",
+    "card_opacity",
+    "border_color",
+    "border_opacity",
+    "border_width",
+    "text_color",
+    "accent_start",
+    "accent_end",
+    "adapt_to_art",
+    "backdrop_opacity",
+    "font_family",
+    "title_size",
+    "artist_size",
+)
+PACK_PRESERVED_KEYS = (
+    "hotkey",
+    "player",
+    "start_visible",
+    "auto_hide_idle",
+    "locked",
+    "monitor",
+)
 
 THEME_PRESETS = {
     "green": {
@@ -224,3 +264,50 @@ def save_config(cfg, app_name="latster-music-widget"):
         return True
     except OSError:
         return False
+
+
+def backup_dir(app_name="latster-music-widget"):
+    return os.path.join(os.path.dirname(config_path(app_name)), "backups")
+
+
+def backup_config(cfg, app_name="latster-music-widget", keep=20):
+    folder = backup_dir(app_name)
+    os.makedirs(folder, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    dest = os.path.join(folder, f"config-{stamp}.json")
+    tmp = dest + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sanitize(cfg), f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, dest)
+    if keep > 0:
+        backups = list_config_backups(app_name)
+        for old in backups[keep:]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+    return dest
+
+
+def list_config_backups(app_name="latster-music-widget"):
+    folder = backup_dir(app_name)
+    try:
+        names = [
+            n for n in os.listdir(folder)
+            if n.startswith("config-") and n.endswith(".json")
+        ]
+    except OSError:
+        return []
+    names.sort(reverse=True)
+    return [os.path.join(folder, n) for n in names]
+
+
+def latest_config_backup(app_name="latster-music-widget"):
+    backups = list_config_backups(app_name)
+    return backups[0] if backups else None
+
+
+def load_config_backup(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return sanitize(json.load(f))
