@@ -57,7 +57,9 @@ class LatsterPackTests(unittest.TestCase):
                     data = payload.encode("utf-8")
                 else:
                     data = payload
-                zf.writestr(member, data)
+                zi = zipfile.ZipInfo(member)
+                zi.filename = member
+                zf.writestr(zi, data)
         return path
 
     def test_export_import_round_trip(self):

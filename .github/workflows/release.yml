@@ -153,6 +153,31 @@ jobs:
           pyinstaller --noconfirm packaging\latster.spec
           python -c "import os; from PIL import Image; os.makedirs('build', exist_ok=True); Image.open('assets/latster_logo.png').convert('RGBA').save('build/latster_logo.ico', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
 
+      - name: Smoke test Windows executable
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "dist\latster-music-widget\latster-music-widget.exe"
+          if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
+          $pHelp = Start-Process -FilePath $exe -ArgumentList @("--help") -Wait -NoNewWindow -PassThru
+          if ($pHelp.ExitCode -ne 0) { throw "--help exited with $($pHelp.ExitCode)" }
+
+          $tmpRoot = Join-Path $env:RUNNER_TEMP "latster-win-smoke"
+          New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+          $packFile = Join-Path $tmpRoot "smoke.latster"
+          python -c "import sys; from widget_core.config import DEFAULTS; from widget_core.pack import export_latster_pack; export_latster_pack(sys.argv[1], {**DEFAULTS, 'width': 512, 'card_color': '#1a1b26'}, pack_name='Smoke Pack', author='CI')" "$packFile"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to create smoke pack" }
+
+          $env:APPDATA = $tmpRoot
+          $env:LOCALAPPDATA = $tmpRoot
+          $pImport = Start-Process -FilePath $exe -ArgumentList @("import", "`"$packFile`"") -Wait -NoNewWindow -PassThru
+          if ($pImport.ExitCode -ne 0) { throw "import exited with $($pImport.ExitCode)" }
+
+          python -c "import json, os, sys; cfg = json.load(open(os.path.join(sys.argv[1], 'Latster', 'latster-music-widget', 'config.json'), encoding='utf-8')); assert cfg['width'] == 512 and cfg['card_color'] == '#1a1b26', cfg" "$tmpRoot"
+          if ($LASTEXITCODE -ne 0) { throw "Imported config verification failed" }
+
       - name: Build Windows portable .zip and Inno Setup installer
         shell: pwsh
         run: |
