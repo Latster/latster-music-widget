@@ -1,4 +1,4 @@
-name: Build and Release .deb
+name: Build and Release
 
 on:
   push:
@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build-linux:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -36,10 +36,31 @@ jobs:
           ver="${ver#v}"
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
 
-      - name: Install build helpers
+      - name: Install Linux build and runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y dpkg python3-pil
+          sudo apt-get install -y dpkg python3-venv python3-gi gir1.2-glib-2.0 \
+            libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
+            libfontconfig1
+
+      - name: Set up Python venv and dependencies
+        run: |
+          python3 -m venv --system-site-packages .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .venv/bin/python -m unittest discover -s tests -v
+
+      - name: Build PyInstaller Linux bundle
+        run: |
+          .venv/bin/pyinstaller --noconfirm packaging/latster.spec
+          test -x dist/latster-music-widget/latster-music-widget
+          dist/latster-music-widget/latster-music-widget --help
 
       - name: Build .deb package
         run: |
@@ -48,23 +69,23 @@ jobs:
 
       - name: Verify .deb metadata and contents
         run: |
-          deb="latster-music-widget_${{ steps.meta.outputs.version }}_all.deb"
+          deb="latster-music-widget_${{ steps.meta.outputs.version }}_amd64.deb"
           test -f "$deb"
           dpkg-deb --info "$deb"
           dpkg-deb --contents "$deb"
 
       - name: Smoke test apt-get install and CLI import
         run: |
-          deb="latster-music-widget_${{ steps.meta.outputs.version }}_all.deb"
+          deb="latster-music-widget_${{ steps.meta.outputs.version }}_amd64.deb"
           sudo apt-get install -y "./$deb"
           test -x /usr/bin/latster-music-widget
-          test -f /opt/latster/latster-music-widget/assets/latster_logo.png
-          test -f /opt/latster/latster-music-widget/platform_api/paths.py
+          test -x /opt/latster/latster-music-widget/latster-music-widget
           test -f /usr/share/applications/latster-music-widget.desktop
           test -f /usr/share/mime/packages/application-x-latster.xml
           test -f /usr/share/icons/hicolor/256x256/apps/latster-music-widget.png
+          latster-music-widget --help
 
-          python3 - <<'PY'
+          .venv/bin/python - <<'PY'
           from widget_core.config import DEFAULTS
           from widget_core.pack import export_latster_pack
           export_latster_pack(
@@ -84,19 +105,93 @@ jobs:
           assert cfg["card_color"] == "#1a1b26", cfg
           PY
 
-          if [ -d /opt/latster/latster-music-widget/__pycache__ ] || [ -d /opt/latster/latster-music-widget/widget_core/__pycache__ ] || [ -d /opt/latster/latster-music-widget/platform_api/__pycache__ ]; then
-            echo "__pycache__ unexpectedly created under /opt/latster/" >&2
-            exit 1
-          fi
+      - name: Upload Linux .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: latster-music-widget_${{ steps.meta.outputs.version }}_amd64.deb
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Determine package version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ inputs.version }}" -ne "") {
+            $ver = "${{ inputs.version }}"
+          } elseif ("${{ github.ref }}" -like "refs/tags/v*") {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+          } else {
+            $ver = "0.1.0"
+          }
+          $ver = $ver.TrimStart('v')
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
 
       - name: Run unit tests
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python3 -m unittest discover -s tests -v
+        run: python -m unittest discover -s tests -v
 
-      - name: Upload .deb to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Build PyInstaller Windows bundle and icon
+        run: |
+          pyinstaller --noconfirm packaging\latster.spec
+          python -c "import os; from PIL import Image; os.makedirs('build', exist_ok=True); Image.open('assets/latster_logo.png').convert('RGBA').save('build/latster_logo.ico', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+
+      - name: Build Windows portable .zip and Inno Setup installer
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          Compress-Archive -Path dist\latster-music-widget -DestinationPath "dist\Latster-Music-Widget-Windows-$ver-portable.zip" -Force
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$ver" packaging\windows.iss
+          if (-not (Test-Path "dist\Latster-Music-Widget-Setup-$ver.exe")) {
+            throw "Installer was not generated"
+          }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            dist\Latster-Music-Widget-Setup-${{ steps.meta.outputs.version }}.exe
+            dist\Latster-Music-Widget-Windows-${{ steps.meta.outputs.version }}-portable.zip
+
+  release:
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: release-artifacts
+
+      - name: Upload artifacts to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: latster-music-widget_${{ steps.meta.outputs.version }}_all.deb
+          files: release-artifacts/*
           generate_release_notes: true

@@ -76,13 +76,35 @@ def lock_file(app_name="latster-music-widget", platform_name=None):
     return os.path.join(runtime_dir(app_name, platform_name), f"{app_name}.ipc.json")
 
 
+def bundle_search_roots(root_dir=None):
+    roots = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            roots.append(meipass)
+        exe_dir = os.path.dirname(os.path.realpath(sys.executable))
+        if exe_dir:
+            roots.append(exe_dir)
+    roots.append(root_dir or _PACKAGE_ROOT)
+    seen = []
+    for r in roots:
+        if r and r not in seen:
+            seen.append(r)
+    return seen
+
+
 def assets_dir(root_dir=None):
-    return os.path.join(root_dir or _PACKAGE_ROOT, "assets")
+    roots = bundle_search_roots(root_dir)
+    for base in roots:
+        candidate = os.path.join(base, "assets")
+        if os.path.isdir(candidate):
+            return candidate
+    return os.path.join(roots[0], "assets")
 
 
 def asset_path(filename, root_dir=None):
-    base = root_dir or _PACKAGE_ROOT
-    for candidate in (os.path.join(base, "assets", filename), os.path.join(base, filename)):
-        if os.path.isfile(candidate):
-            return candidate
+    for base in bundle_search_roots(root_dir):
+        for candidate in (os.path.join(base, "assets", filename), os.path.join(base, filename)):
+            if os.path.isfile(candidate):
+                return candidate
     return None

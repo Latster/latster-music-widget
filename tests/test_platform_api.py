@@ -58,6 +58,19 @@ class PlatformPathsTests(unittest.TestCase):
             self.assertEqual(cfg, "/Users/alice/Library/Application Support/Latster/latster-music-widget/config.json")
             self.assertEqual(cache, "/Users/alice/Library/Caches/Latster/latster-music-widget")
 
+    def test_frozen_asset_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meipass = os.path.join(tmp, "_internal")
+            os.makedirs(os.path.join(meipass, "assets"), exist_ok=True)
+            logo = os.path.join(meipass, "assets", "latster_logo.png")
+            with open(logo, "wb") as f:
+                f.write(b"\x89PNG")
+            with patch.object(sys, "frozen", True, create=True), \
+                 patch.object(sys, "_MEIPASS", meipass, create=True), \
+                 patch.object(sys, "executable", os.path.join(tmp, "latster-music-widget.exe")):
+                self.assertEqual(paths.asset_path("latster_logo.png"), logo)
+                self.assertEqual(paths.assets_dir(), os.path.join(meipass, "assets"))
+
 
 class SingleInstanceTests(unittest.TestCase):
     def test_round_trip_commands_and_stale_cleanup(self):

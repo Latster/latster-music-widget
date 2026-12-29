@@ -19,7 +19,15 @@ resolve_version() {
 }
 
 VERSION="$(resolve_version "${1:-}")"
-OUT_DEB="${OUT_DIR}/${APP_NAME}_${VERSION}_all.deb"
+BUNDLE_DIR="${2:-${BUNDLE_DIR:-$ROOT/dist/$APP_NAME}}"
+ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+OUT_DEB="${OUT_DIR}/${APP_NAME}_${VERSION}_${ARCH}.deb"
+
+if [ ! -f "$BUNDLE_DIR/$APP_NAME" ]; then
+  echo "PyInstaller bundle not found at $BUNDLE_DIR/$APP_NAME" >&2
+  echo "Run: pyinstaller --noconfirm packaging/latster.spec" >&2
+  exit 1
+fi
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -27,31 +35,18 @@ trap 'rm -rf "$STAGE"' EXIT
 APP_DIR="$STAGE/opt/latster/$APP_NAME"
 install -d -m 0755 \
   "$STAGE/DEBIAN" \
-  "$APP_DIR/widget_core" \
-  "$APP_DIR/platform_api" \
-  "$APP_DIR/assets" \
+  "$APP_DIR" \
   "$STAGE/usr/bin" \
   "$STAGE/usr/share/applications" \
   "$STAGE/usr/share/icons/hicolor/256x256/apps" \
   "$STAGE/usr/share/mime/packages"
 
-install -m 0755 "$ROOT/latster-music-widget.py" "$APP_DIR/latster-music-widget.py"
-install -m 0644 "$ROOT/latster_settings.py" "$APP_DIR/latster_settings.py"
-install -m 0644 "$ROOT/latster_mpris.py" "$APP_DIR/latster_mpris.py"
-for py in "$ROOT"/widget_core/*.py; do
-  install -m 0644 "$py" "$APP_DIR/widget_core/$(basename "$py")"
-done
-for py in "$ROOT"/platform_api/*.py; do
-  install -m 0644 "$py" "$APP_DIR/platform_api/$(basename "$py")"
-done
-for asset in "$ROOT"/assets/*; do
-  [ -f "$asset" ] && install -m 0644 "$asset" "$APP_DIR/assets/$(basename "$asset")"
-done
+cp -a "$BUNDLE_DIR/." "$APP_DIR/"
+chmod 0755 "$APP_DIR/$APP_NAME"
 
 cat > "$STAGE/usr/bin/$APP_NAME" <<'EOF'
 #!/bin/sh
-export PYTHONDONTWRITEBYTECODE=1
-exec python3 -B /opt/latster/latster-music-widget/latster-music-widget.py "$@"
+exec /opt/latster/latster-music-widget/latster-music-widget "$@"
 EOF
 chmod 0755 "$STAGE/usr/bin/$APP_NAME"
 
@@ -73,6 +68,7 @@ fi
 
 INSTALLED_SIZE="$(du -sk "$STAGE/opt" "$STAGE/usr" | awk '{s += $1} END {print s}')"
 sed -e "s/^Version: @VERSION@$/Version: ${VERSION}/" \
+    -e "s/^Architecture: .*$/Architecture: ${ARCH}/" \
     -e "s/^Installed-Size: @INSTALLED_SIZE@$/Installed-Size: ${INSTALLED_SIZE}/" \
     "$ROOT/debian/control" > "$STAGE/DEBIAN/control"
 
