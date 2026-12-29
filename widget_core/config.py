@@ -275,7 +275,11 @@ def backup_config(cfg, app_name="latster-music-widget", keep=20):
     folder = backup_dir(app_name)
     os.makedirs(folder, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    dest = os.path.join(folder, f"config-{stamp}.json")
+    idx = 0
+    dest = os.path.join(folder, f"config-{stamp}-{idx:02d}.json")
+    while os.path.exists(dest):
+        idx += 1
+        dest = os.path.join(folder, f"config-{stamp}-{idx:02d}.json")
     tmp = dest + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(sanitize(cfg), f, indent=2, sort_keys=True)

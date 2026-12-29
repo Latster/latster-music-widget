@@ -31,7 +31,15 @@ class LatsterPackTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_dir = self._tmp.name
-        self._env_patch = patch.dict(os.environ, {"XDG_CONFIG_HOME": self.tmp_dir})
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "XDG_CONFIG_HOME": self.tmp_dir,
+                "XDG_DATA_HOME": self.tmp_dir,
+                "APPDATA": self.tmp_dir,
+                "LOCALAPPDATA": self.tmp_dir,
+            },
+        )
         self._env_patch.start()
         self.app_name = "latster-music-widget"
 

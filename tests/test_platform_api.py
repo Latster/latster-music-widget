@@ -24,19 +24,19 @@ class PlatformPathsTests(unittest.TestCase):
         ):
             self.assertEqual(
                 paths.config_file("latster-music-widget", platform_name="linux"),
-                "/tmp/xdg_cfg/latster-music-widget/config.json",
+                os.path.join("/tmp/xdg_cfg", "latster-music-widget", "config.json"),
             )
             self.assertEqual(
                 paths.data_dir("latster-music-widget", platform_name="linux"),
-                "/tmp/xdg_data/latster/latster-music-widget",
+                os.path.join("/tmp/xdg_data", "latster", "latster-music-widget"),
             )
             self.assertEqual(
                 paths.cache_dir("latster-music-widget", platform_name="linux"),
-                "/tmp/xdg_cache/latster-music-widget",
+                os.path.join("/tmp/xdg_cache", "latster-music-widget"),
             )
             self.assertEqual(
                 paths.lock_file("latster-music-widget", platform_name="linux"),
-                "/tmp/xdg_run/latster-music-widget.ipc.json",
+                os.path.join("/tmp/xdg_run", "latster-music-widget.ipc.json"),
             )
 
     def test_windows_paths(self):
@@ -55,8 +55,14 @@ class PlatformPathsTests(unittest.TestCase):
         with patch("os.path.expanduser", return_value="/Users/alice"):
             cfg = paths.config_file("latster-music-widget", platform_name="darwin")
             cache = paths.cache_dir("latster-music-widget", platform_name="darwin")
-            self.assertEqual(cfg, "/Users/alice/Library/Application Support/Latster/latster-music-widget/config.json")
-            self.assertEqual(cache, "/Users/alice/Library/Caches/Latster/latster-music-widget")
+            self.assertEqual(
+                cfg,
+                os.path.join("/Users/alice", "Library", "Application Support", "Latster", "latster-music-widget", "config.json"),
+            )
+            self.assertEqual(
+                cache,
+                os.path.join("/Users/alice", "Library", "Caches", "Latster", "latster-music-widget"),
+            )
 
     def test_frozen_asset_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:

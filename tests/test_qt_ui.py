@@ -46,7 +46,15 @@ class QtUiSmokeTests(unittest.TestCase):
     def test_base_glass_widget_and_resize_grip(self):
         from widget_core.window import BaseGlassWidget, ResizeGrip
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+            with patch.dict(
+                os.environ,
+                {
+                    "XDG_CONFIG_HOME": tmp,
+                    "XDG_DATA_HOME": tmp,
+                    "APPDATA": tmp,
+                    "LOCALAPPDATA": tmp,
+                },
+            ):
                 win = BaseGlassWidget(app_name="latster-music-widget")
                 grip = ResizeGrip(win)
                 self.assertEqual(grip.width(), 14)
@@ -63,7 +71,17 @@ class QtUiSmokeTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("latster_music_widget_app", app_file)
         mod = importlib.util.module_from_spec(spec)
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp, "XDG_CACHE_HOME": tmp, "XDG_RUNTIME_DIR": tmp}):
+            with patch.dict(
+                os.environ,
+                {
+                    "XDG_CONFIG_HOME": tmp,
+                    "XDG_DATA_HOME": tmp,
+                    "XDG_CACHE_HOME": tmp,
+                    "XDG_RUNTIME_DIR": tmp,
+                    "APPDATA": tmp,
+                    "LOCALAPPDATA": tmp,
+                },
+            ):
                 spec.loader.exec_module(mod)
                 with patch.object(mod, "create_media_backend", return_value=NullMediaBackend()):
                     w = mod.LatsterMusicWidget(force_visible=False, open_settings=False)
