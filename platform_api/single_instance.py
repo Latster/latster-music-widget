@@ -101,21 +101,29 @@ class SingleInstanceServer:
         parent = os.path.dirname(os.path.abspath(self.endpoint_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        tmp = f"{self.endpoint_path}.tmp"
+        tmp = f"{self.endpoint_path}.{os.getpid()}.tmp"
         payload = {
             "pid": os.getpid(),
             "host": "127.0.0.1",
             "port": self._port,
             "token": self._token,
         }
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-            f.write("\n")
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, self.endpoint_path)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+                f.write("\n")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.endpoint_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()

@@ -44,5 +44,23 @@ Root: HKA; Subkey: "Software\Classes\Latster.ThemePack"; ValueType: string; Valu
 Root: HKA; Subkey: "Software\Classes\Latster.ThemePack\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\latster-music-widget.exe,0"
 Root: HKA; Subkey: "Software\Classes\Latster.ThemePack\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\latster-music-widget.exe"" ""settings"" ""%1"""
 
+[UninstallRun]
+Filename: "{app}\latster-music-widget.exe"; Parameters: "quit"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "QuitLatsterMusic"
+
 [Run]
 Filename: "{app}\latster-music-widget.exe"; Parameters: "settings"; Description: "{cm:LaunchProgram,Latster Music Widget}"; Flags: nowait postinstall skipifsilent unchecked
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  PrevExe: String;
+  ResultCode: Integer;
+begin
+  PrevExe := ExpandConstant('{localappdata}\Latster\MusicWidget\latster-music-widget.exe');
+  if FileExists(PrevExe) then
+  begin
+    Exec(PrevExe, 'quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(300);
+  end;
+  Result := '';
+end;

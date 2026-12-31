@@ -8,6 +8,9 @@ from platform_api.windowing import (
     HotkeyManager,
     apply_widget_layer,
     apply_widget_window_chrome,
+    is_qt_wayland,
+    start_system_move,
+    start_system_resize,
 )
 from .config import DEFAULTS, load_config, sanitize, save_config
 
@@ -67,6 +70,7 @@ class BaseGlassWidget(QWidget):
         self.shown = False
         self.hovering = False
         self.dragging = False
+        self._drag_moved = False
         self.resizing = False
         self._resize_edge = None
         self._press_global = QPoint()
@@ -85,11 +89,11 @@ class BaseGlassWidget(QWidget):
 
         self._drag_timer = QTimer(self)
         self._drag_timer.setSingleShot(True)
-        self._drag_timer.timeout.connect(self.save_dragged_pos)
+        self._drag_timer.timeout.connect(lambda: self.save_dragged_pos(finish=False))
 
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
-        self._resize_timer.timeout.connect(self.save_resized_dims)
+        self._resize_timer.timeout.connect(lambda: self.save_resized_dims(finish=False))
 
         self.setObjectName("latsterRoot")
         self.setWindowTitle(title)
@@ -101,7 +105,7 @@ class BaseGlassWidget(QWidget):
         if self.cfg.get("locked"):
             return None
         w, h = self.width(), self.height()
-        m = 12
+        m = 14
         left, right = x < m, x >= w - m
         top, bottom = y < m, y >= h - m
         if top and left:
@@ -130,15 +134,25 @@ class BaseGlassWidget(QWidget):
             pos = event.position()
             edge = self.resize_edge(pos.x(), pos.y())
             if edge is not None:
+                if is_qt_wayland() and start_system_resize(self, edge):
+                    event.accept()
+                    return
                 self.resizing = True
                 self._resize_edge = edge
                 self._press_global = event.globalPosition().toPoint()
                 self._press_geom = QRect(self.geometry())
                 self.on_resize_start()
+                self.grabMouse()
+                event.accept()
+                return
+            if is_qt_wayland() and start_system_move(self):
                 event.accept()
                 return
             self.dragging = True
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._drag_moved = False
+            self._press_global = event.globalPosition().toPoint()
+            self._drag_offset = self._press_global - self.frameGeometry().topLeft()
+            self.grabMouse()
             event.accept()
             return
         if event.button() == Qt.RightButton:
@@ -175,9 +189,13 @@ class BaseGlassWidget(QWidget):
             return
 
         if self.dragging:
-            self.move(gpos - self._drag_offset)
-            if self.shown and self.cfg["position_mode"] == "fixed":
-                self._drag_timer.start(400)
+            delta = gpos - self._press_global
+            if abs(delta.x()) + abs(delta.y()) > 3:
+                self._drag_moved = True
+            if self._drag_moved:
+                self.move(gpos - self._drag_offset)
+                if self.shown:
+                    self._drag_timer.start(400)
             event.accept()
             return
 
@@ -193,17 +211,41 @@ class BaseGlassWidget(QWidget):
         if event.button() == Qt.LeftButton:
             if self.resizing:
                 self._resize_timer.stop()
+                self._release_mouse_safely()
                 self.save_resized_dims()
                 event.accept()
                 return
             if self.dragging:
-                self.dragging = False
-                if self.shown and self.cfg["position_mode"] == "fixed":
-                    self._drag_timer.stop()
-                    self.save_dragged_pos()
+                self._drag_timer.stop()
+                self._release_mouse_safely()
+                if self.shown and self._drag_moved:
+                    self.save_dragged_pos(finish=True)
+                else:
+                    self.dragging = False
+                    self._drag_moved = False
                 event.accept()
                 return
         super().mouseReleaseEvent(event)
+
+    def _release_mouse_safely(self):
+        try:
+            if QWidget.mouseGrabber() is self:
+                self.releaseMouse()
+        except Exception:
+            pass
+
+    def _cancel_interactive_gesture(self):
+        self._drag_timer.stop()
+        self._resize_timer.stop()
+        self._release_mouse_safely()
+        self.dragging = False
+        self._drag_moved = False
+        self.resizing = False
+        self._resize_edge = None
+
+    def hideEvent(self, event):
+        self._cancel_interactive_gesture()
+        super().hideEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -244,12 +286,14 @@ class BaseGlassWidget(QWidget):
     def show_menu(self, event):
         pass
 
-    def save_resized_dims(self):
-        self.resizing = False
-        self._resize_edge = None
+    def save_resized_dims(self, finish=True):
+        if finish:
+            self.resizing = False
+            self._resize_edge = None
         w, h = self.width(), self.height()
         self._cur_w, self._cur_h = w, h
-        self.on_resize_settled(w, h)
+        if finish:
+            self.on_resize_settled(w, h)
         changes = {"width": w, "height": h}
         if self.cfg["position_mode"] == "fixed":
             changes["pos_x"] = self.x()
@@ -260,16 +304,25 @@ class BaseGlassWidget(QWidget):
         finally:
             self._applying_interactive = False
 
-    def save_dragged_pos(self):
-        self.dragging = False
+    def save_dragged_pos(self, finish=True):
+        moved = self._drag_moved
+        if finish:
+            self.dragging = False
+            self._drag_moved = False
+        if not moved:
+            return
+        changes = {"pos_x": self.x(), "pos_y": self.y()}
+        if self.cfg["position_mode"] != "fixed":
+            changes["position_mode"] = "fixed"
         self._applying_interactive = True
         try:
-            self.update_config({"pos_x": self.x(), "pos_y": self.y()})
+            self.update_config(changes)
         finally:
             self._applying_interactive = False
 
     def apply_window_hints(self):
-        apply_widget_layer(self, self.cfg["layer"])
+        if apply_widget_layer(self, self.cfg["layer"]) and self.shown:
+            self.place()
 
     def monitor_workarea(self):
         screens = QGuiApplication.screens()
@@ -298,10 +351,16 @@ class BaseGlassWidget(QWidget):
                 return c["pos_x"], c["pos_y"]
             mode = "center"
         wa = self.monitor_workarea()
-        left, right = wa.x() + m, wa.x() + wa.width() - w - m
-        top, bottom = wa.y() + m, wa.y() + wa.height() - h - m
+        eff_m = min(m, max(0, (wa.width() - w) // 2), max(0, (wa.height() - h) // 2))
+        left = wa.x() + eff_m
+        right = max(wa.x(), wa.x() + wa.width() - w - eff_m)
+        top = wa.y() + eff_m
+        bottom = max(wa.y(), wa.y() + wa.height() - h - eff_m)
         if mode == "center":
-            return wa.x() + (wa.width() - w) // 2, wa.y() + (wa.height() - h) // 2
+            return (
+                max(wa.x(), wa.x() + (wa.width() - w) // 2),
+                max(wa.y(), wa.y() + (wa.height() - h) // 2),
+            )
         x = left if mode.endswith("left") else right
         y = top if mode.startswith("top") else bottom
         return x, y

@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from platform_api import autostart
 from platform_api.paths import asset_path
 from platform_api.windowing import (
     display_accelerator,
@@ -99,6 +100,21 @@ _QT_MOD_KEYS = {
     Qt.Key_Super_R,
     Qt.Key_CapsLock,
     Qt.Key_NumLock,
+}
+
+_QT_SPECIAL_KEYS = {
+    Qt.Key_Delete: "Delete",
+    Qt.Key_Insert: "Insert",
+    Qt.Key_Home: "Home",
+    Qt.Key_End: "End",
+    Qt.Key_Return: "Return",
+    Qt.Key_Enter: "Return",
+    Qt.Key_Tab: "Tab",
+    Qt.Key_Left: "Left",
+    Qt.Key_Right: "Right",
+    Qt.Key_Up: "Up",
+    Qt.Key_Down: "Down",
+    Qt.Key_Space: "space",
 }
 
 _ROOT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -389,14 +405,16 @@ class HotkeyButton(QPushButton):
             mod_set.add("meta")
 
         text = event.text()
-        if Qt.Key_F1 <= key <= Qt.Key_F24:
+        if key in _QT_SPECIAL_KEYS:
+            key_name = _QT_SPECIAL_KEYS[key]
+        elif key == Qt.Key_Backspace:
+            key_name = "BackSpace"
+        elif Qt.Key_F1 <= key <= Qt.Key_F24:
             key_name = f"F{key - Qt.Key_F1 + 1}"
         elif Qt.Key_A <= key <= Qt.Key_Z:
             key_name = chr(ord("a") + (key - Qt.Key_A))
         elif Qt.Key_0 <= key <= Qt.Key_9:
             key_name = chr(ord("0") + (key - Qt.Key_0))
-        elif key == Qt.Key_Space:
-            key_name = "space"
         elif text and text.isalnum():
             key_name = text.lower()
         else:
@@ -496,6 +514,11 @@ class SettingsWindow(QWidget):
         self.refresh_style()
         self.sync_from_config()
         self.show()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._syncing:
+            self.sync_from_config()
 
     def _page(self, rows):
         container = QWidget()
@@ -679,9 +702,6 @@ class SettingsWindow(QWidget):
 
         preset_updates = {k: res["config"][k] for k in PACK_PRESET_KEYS}
         self.app.update_config(preset_updates)
-        self.app.refresh_style()
-        self.sync_from_config()
-        self.refresh_style()
         m = res["manifest"]
         by_txt = f" by {m['author']}" if m.get("author") else ""
         self._show_pack_message("Pack imported", f"Applied '{m['pack_name']}'{by_txt}.")
@@ -693,21 +713,15 @@ class SettingsWindow(QWidget):
             self._show_pack_message("Revert failed", str(exc), is_error=True)
             return
         self.app.update_config(restored)
-        self.app.refresh_style()
-        self.sync_from_config()
-        self.refresh_style()
         self._show_pack_message("Pack reverted", "Restored the previous widget configuration.")
 
     def apply_size_preset(self, w, h):
         self.app.update_config({"width": w, "height": h})
-        self.sync_from_config()
 
     def apply_preset(self, key):
         preset = dict(THEME_PRESETS[key])
         preset.pop("label", None)
         self.app.update_config(preset)
-        self.sync_from_config()
-        self.refresh_style()
 
     def _packs_page(self):
         pack_intro = QLabel(
@@ -764,6 +778,8 @@ class SettingsWindow(QWidget):
         use_now = QPushButton("Use current position")
         use_now.clicked.connect(self.on_use_current_position)
 
+        self.monitor_combo = self._combo("monitor", monitors, int)
+
         return self._page([
             "Card Size & Cover",
             ("Quick size", self._size_presets_row()),
@@ -782,12 +798,30 @@ class SettingsWindow(QWidget):
             ("Lock position & size", self._switch("locked"),
              "Prevent accidental dragging or resizing"),
             ("Position", self._combo("position_mode", POSITION_OPTIONS)),
-            ("Monitor", self._combo("monitor", monitors, int)),
+            ("Monitor", self.monitor_combo),
             ("Edge margin (px)", self.spin_margin, "Used by corner positions"),
             ("X position", self.spin_x),
             ("Y position", self.spin_y),
             (None, use_now),
         ])
+
+    def _autostart_switch(self):
+        w = ToggleSwitch()
+
+        def on_toggle(checked):
+            if self._syncing:
+                return
+            if checked:
+                autostart.enable(self.app.APP_NAME)
+            else:
+                autostart.disable(self.app.APP_NAME)
+            w.blockSignals(True)
+            w.setChecked(autostart.is_enabled(self.app.APP_NAME))
+            w.blockSignals(False)
+
+        w.toggled.connect(on_toggle)
+        self._syncers.append(lambda: w.setChecked(autostart.is_enabled(self.app.APP_NAME)))
+        return w
 
     def _player_page(self):
         return self._page([
@@ -796,6 +830,8 @@ class SettingsWindow(QWidget):
              '"auto" follows whichever media player is active'),
             "Window & Startup",
             ("Window layer", self._combo("layer", LAYER_OPTIONS)),
+            ("Launch at login", self._autostart_switch(),
+             "Start Latster Music Widget automatically when you sign in"),
             ("Start visible at login", self._switch("start_visible")),
             ("Auto-hide when idle", self._switch("auto_hide_idle"),
              "Hide after 12s when paused or no player is active"),
@@ -880,8 +916,15 @@ class SettingsWindow(QWidget):
         w = QSpinBox()
         w.setRange(lo, hi)
         w.setSingleStep(step)
+        w.setKeyboardTracking(False)
         w.valueChanged.connect(lambda val: self._push(key, int(val)))
-        self._syncers.append(lambda: w.setValue(int(self.app.cfg[key])))
+
+        def sync():
+            val = int(self.app.cfg[key])
+            if not w.hasFocus() and w.value() != val:
+                w.setValue(val)
+
+        self._syncers.append(sync)
         return w
 
     def _opacity(self, key, max_pct=100):
@@ -910,8 +953,9 @@ class SettingsWindow(QWidget):
 
         def sync():
             v = int(round(self.app.cfg[key] * 100)) if scale_100 else int(self.app.cfg[key])
-            slider.setValue(v)
             val_lbl.setText(f"{v}%")
+            if not slider.isSliderDown() and slider.value() != v:
+                slider.setValue(v)
 
         self._syncers.append(sync)
         lay.addWidget(slider)
@@ -957,20 +1001,43 @@ class SettingsWindow(QWidget):
         self._syncers.append(sync)
         return w
 
+    @staticmethod
+    def _clean_player_item(raw):
+        text = (raw or "").strip()
+        if text.startswith("org.mpris.MediaPlayer2."):
+            return text[len("org.mpris.MediaPlayer2."):].split(".")[0]
+        base = os.path.splitext(os.path.basename(text.split("!")[0]))[0]
+        parts = [p for p in base.split(".") if p and p.lower() not in ("com", "org", "net", "app", "exe")]
+        return parts[0] if parts else base.split(".")[0]
+
     def _player_picker(self):
         w = QComboBox()
         w.setEditable(True)
         w.setMinimumWidth(160)
-        w.addItem("auto")
-        try:
-            backend = getattr(self.app, "media", None) or getattr(self.app, "mpris", None)
-            players = backend.list_players() if backend is not None else []
-            for bus_name in players:
-                short = bus_name.replace("org.mpris.MediaPlayer2.", "").split(".")[0]
-                if short and short != "auto":
-                    w.addItem(short)
-        except Exception:
-            pass
+
+        def populate():
+            seen = {"auto"}
+            items = ["auto"]
+            try:
+                backend = getattr(self.app, "media", None) or getattr(self.app, "mpris", None)
+                players = backend.list_players() if backend is not None else []
+                for raw in players:
+                    short = self._clean_player_item(raw)
+                    if short and short not in seen:
+                        seen.add(short)
+                        items.append(short)
+            except Exception:
+                pass
+            existing = [w.itemText(i) for i in range(w.count())]
+            if existing != items:
+                cur_txt = self.app.cfg["player"]
+                w.blockSignals(True)
+                w.clear()
+                w.addItems(items)
+                w.setCurrentText(cur_txt)
+                w.blockSignals(False)
+
+        populate()
 
         def commit():
             txt = w.currentText().strip()
@@ -978,9 +1045,15 @@ class SettingsWindow(QWidget):
             if not txt:
                 w.setCurrentText(self.app.cfg["player"])
 
+        def sync():
+            populate()
+            cur = self.app.cfg["player"]
+            if not w.lineEdit().hasFocus() and w.currentText() != cur:
+                w.setCurrentText(cur)
+
         w.lineEdit().editingFinished.connect(commit)
         w.activated.connect(lambda _idx: commit())
-        self._syncers.append(lambda: w.setCurrentText(self.app.cfg["player"]))
+        self._syncers.append(sync)
         return w
 
     def _font_row(self):
@@ -1097,7 +1170,7 @@ class SettingsWindow(QWidget):
             "off": "Click and press a shortcut (for example Ctrl+Alt+S). Backspace clears it.",
             "ok": "Active — press this combination anytime to show or hide the card.",
             "failed": "Could not register that shortcut (another app probably uses it).",
-            "missing": "Global shortcuts require X11 Keybinder or Windows RegisterHotKey.",
+            "missing": "Global shortcuts require Windows RegisterHotKey or a desktop shortcut binding.",
             "unsupported": "Bind `latster-music-widget toggle` in your desktop keyboard settings.",
         }
         self.hotkey_note.setText(notes.get(self.app.hotkey_status, ""))
@@ -1116,6 +1189,7 @@ class SettingsWindow(QWidget):
         fixed = mode == "fixed"
         self.spin_x.setEnabled(fixed)
         self.spin_y.setEnabled(fixed)
+        self.monitor_combo.setEnabled(not fixed)
         self.spin_margin.setEnabled(mode not in ("fixed", "center"))
 
     def refresh_style(self):
@@ -1128,5 +1202,3 @@ class SettingsWindow(QWidget):
 
     def on_reset(self):
         self.app.reset_config()
-        self.sync_from_config()
-        self.refresh_style()

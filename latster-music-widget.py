@@ -27,6 +27,7 @@ def _ensure_stdio():
 
 _ensure_stdio()
 
+from platform_api.autostart import sync_linux_desktop_entry
 from platform_api.media_backend import create_media_backend
 from platform_api.paths import cache_dir as platform_cache_dir
 from platform_api.single_instance import (
@@ -58,6 +59,9 @@ if len(sys.argv) >= 2 and sys.argv[1] == "import":
     _run_cli_import(_imp_parser.parse_args(sys.argv[2:]).pack_path)
     sys.exit(0)
 
+if sys.platform.startswith("linux") and "QT_QPA_PLATFORM" not in os.environ and os.environ.get("DISPLAY"):
+    os.environ["QT_QPA_PLATFORM"] = "xcb"
+
 from PIL import Image, ImageFilter
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -78,11 +82,13 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QSlider,
     QStyle,
     QStyleOptionSlider,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -255,7 +261,10 @@ class _ElidedLabel(QLabel):
         return QSize(40, self.fontMetrics().height() + 4)
 
     def setText(self, text):
-        self._full_text = text or ""
+        new_text = text or ""
+        if new_text == self._full_text:
+            return
+        self._full_text = new_text
         super().setText(self._full_text)
         self.updateGeometry()
         self.update()
@@ -284,6 +293,7 @@ class ClickableSlider(QSlider):
         super().__init__(Qt.Horizontal, parent)
         self.setRange(0, 1000)
         self.setFocusPolicy(Qt.NoFocus)
+        self._groove_drag = False
         self.sliderMoved.connect(lambda val: self.ratio_changed.emit(val / 1000.0))
 
     def set_ratio(self, ratio):
@@ -295,25 +305,51 @@ class ClickableSlider(QSlider):
     def ratio(self):
         return self.value() / 1000.0
 
+    def _pos_to_value(self, x_pos):
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+        span = max(1, groove.width() - handle.width())
+        return QStyle.sliderValueFromPosition(
+            self.minimum(),
+            self.maximum(),
+            x_pos - groove.x() - handle.width() // 2,
+            span,
+            opt.upsideDown,
+        )
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             opt = QStyleOptionSlider()
             self.initStyleOption(opt)
-            groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
             handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
             pos = event.position().toPoint()
             if not handle.contains(pos):
-                span = max(1, groove.width() - handle.width())
-                val = QStyle.sliderValueFromPosition(
-                    self.minimum(),
-                    self.maximum(),
-                    pos.x() - groove.x() - handle.width() // 2,
-                    span,
-                    opt.upsideDown,
-                )
+                self._groove_drag = True
+                val = self._pos_to_value(pos.x())
                 self.setValue(val)
                 self.ratio_changed.emit(val / 1000.0)
+                event.accept()
+                return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._groove_drag and (event.buttons() & Qt.LeftButton):
+            val = self._pos_to_value(event.position().toPoint().x())
+            if val != self.value():
+                self.setValue(val)
+                self.ratio_changed.emit(val / 1000.0)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._groove_drag and event.button() == Qt.LeftButton:
+            self._groove_drag = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class Art(QWidget):
@@ -324,11 +360,15 @@ class Art(QWidget):
         self.radius = radius
         self.configure(size, radius)
 
-    def configure(self, size, radius, keep_pb=True):
+    def configure(self, size, radius, keep_pb=True, pin_size=True):
         self.size, self.radius = size, radius
         if not keep_pb:
             self.pixmap = None
-        self.setFixedSize(size, size)
+        if pin_size:
+            self.setFixedSize(size, size)
+        else:
+            self.setMinimumSize(48, 48)
+            self.setMaximumSize(size, size)
         self.update()
 
     def set_pixmap(self, pm):
@@ -436,6 +476,8 @@ class LatsterMusicWidget(BaseGlassWidget):
                 app.setWindowIcon(logo_icon)
 
         self.settings_win = None
+        self._quitting = False
+        self.tray = None
         self._ctrl_scale = 1.0
         self._last_vol_icon = "vol_high"
 
@@ -525,6 +567,7 @@ class LatsterMusicWidget(BaseGlassWidget):
 
         self.art_url = None
         self._art_loading = None
+        self._loaded_req = None
         self.art_gen = 0
         self.art_accent = None
         self.backdrop_pm = None
@@ -575,6 +618,7 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.apply_config(None)
         self.on_hover_changed(False)
         self._position_overlays()
+        self._init_tray(logo_icon)
 
         self._ipc_bridge, dispatcher = make_qt_dispatcher(self.on_ipc_command)
         self._ipc = SingleInstanceServer(
@@ -611,12 +655,45 @@ class LatsterMusicWidget(BaseGlassWidget):
         b.raise_()
         return b
 
+    def _init_tray(self, logo_icon):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self)
+        if logo_icon is not None:
+            tray.setIcon(logo_icon)
+        else:
+            tray.setIcon(self.windowIcon())
+        tray.setToolTip("Latster Music Widget")
+        menu = QMenu()
+        self._tray_toggle_act = menu.addAction("Show Widget", self.on_sig_toggle)
+        menu.addAction("Settings…", self.open_settings)
+        self._tray_lock_act = menu.addAction("Lock Position & Size", self.toggle_lock)
+        menu.addSeparator()
+        menu.addAction("Quit", self.quit)
+        menu.aboutToShow.connect(self._sync_tray_menu)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray_menu = menu
+        self.tray = tray
+
+    def _sync_tray_menu(self):
+        if hasattr(self, "_tray_toggle_act"):
+            self._tray_toggle_act.setText("Hide Widget" if self.shown else "Show Widget")
+        if hasattr(self, "_tray_lock_act"):
+            locked = bool(self.cfg.get("locked"))
+            self._tray_lock_act.setText("Unlock Position & Size" if locked else "Lock Position & Size")
+
+    def _on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.Trigger:
+            self.on_sig_toggle()
+
     def _position_overlays(self):
         w, h = self.card.width(), self.card.height()
         self.close_btn.move(max(0, w - 14 - 22), 12)
         self.gear_btn.move(max(0, w - 42 - 22), 12)
         self.lock_btn.move(max(0, w - 70 - 22), 12)
-        self.resize_grip.move(max(0, w - 22), max(0, h - 22))
+        self.resize_grip.move(max(0, w - 16), max(0, h - 16))
         for overlay in (self.close_btn, self.gear_btn, self.lock_btn, self.resize_grip):
             overlay.raise_()
 
@@ -669,7 +746,6 @@ class LatsterMusicWidget(BaseGlassWidget):
     def on_config_updated(self, _changed):
         if self.settings_win is not None:
             self.settings_win.sync_from_config()
-            self.settings_win.refresh_style()
 
     def apply_config(self, changed):
         c = self.cfg
@@ -682,7 +758,9 @@ class LatsterMusicWidget(BaseGlassWidget):
             self.art.setVisible(c["show_art"])
             self.elapsed.setVisible(c["show_time"])
             self.total.setVisible(c["show_time"])
-            self.vol_box.setVisible(c["show_volume"])
+            self.vol_box.setVisible(
+                bool(c["show_volume"]) and getattr(self.media, "supports_volume", True)
+            )
 
         if touched("locked"):
             locked = c["locked"]
@@ -699,12 +777,20 @@ class LatsterMusicWidget(BaseGlassWidget):
         else:
             self.refresh_style()
 
+        if touched("title_size", "artist_size", "font_family"):
+            self.title_lbl.updateGeometry()
+            self.artist_lbl.updateGeometry()
+
+        if touched("adapt_to_art") and not c["adapt_to_art"]:
+            self.set_art_accent(None)
+
         need_backdrop_reload = (
             touched("backdrop_opacity")
             and c["backdrop_opacity"] > 0.005
             and self.backdrop_pm is None
         )
-        if touched("adapt_to_art") or need_backdrop_reload or (
+        need_adapt_reload = touched("adapt_to_art") and bool(c["adapt_to_art"])
+        if need_adapt_reload or need_backdrop_reload or (
             self.art.size != self._last_loaded_art_size and self.art_url
         ):
             if self.wanted and self.art_url:
@@ -790,7 +876,7 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.shuffle_btn.setVisible(show_extra)
         self.loop_btn.setVisible(show_extra)
 
-        self.art.configure(art_size, art_radius, keep_pb=True)
+        self.art.configure(art_size, art_radius, keep_pb=True, pin_size=not from_resize)
         self.vol.setFixedWidth(max(72, int(round(86 * s))))
         self._position_overlays()
         self.refresh_style()
@@ -887,11 +973,25 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.apply_config(None)
         self.on_config_updated(None)
 
+    def closeEvent(self, event):
+        if not self._quitting:
+            event.ignore()
+            self.set_wanted(False)
+            return
+        super().closeEvent(event)
+
     def quit(self):
+        self._quitting = True
+        for attr in ("_poll_timer", "_term_timer", "_art_reload_timer", "_seek_timer", "_vol_timer"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                t.stop()
         if self._save_timer.isActive():
             self._save_timer.stop()
             save_config(self.cfg, self.APP_NAME)
-        self._ipc.stop()
+        if self.tray is not None:
+            self.tray.hide()
+        self.cleanup()
         app = QApplication.instance()
         if app is not None:
             app.quit()
@@ -900,6 +1000,11 @@ class LatsterMusicWidget(BaseGlassWidget):
         ipc = getattr(self, "_ipc", None)
         if ipc is not None:
             ipc.stop()
+        media = getattr(self, "media", None)
+        if media is not None:
+            shutdown = getattr(media, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
         shutil.rmtree(self.cache_dir, ignore_errors=True)
 
     def on_seek(self, value):
@@ -923,7 +1028,7 @@ class LatsterMusicWidget(BaseGlassWidget):
             self._vol_timer.start(80)
 
     def wheelEvent(self, event):
-        if not self.cfg["show_volume"]:
+        if not self.cfg["show_volume"] or not getattr(self.media, "supports_volume", True):
             super().wheelEvent(event)
             return
         dy = event.angleDelta().y()
@@ -960,6 +1065,7 @@ class LatsterMusicWidget(BaseGlassWidget):
             self.art_url = url
             self.art_gen += 1
             self._art_loading = None
+            self._loaded_req = None
             self.art.set_pixmap(None)
             self.backdrop_pm = None
             self._last_loaded_art_size = 0
@@ -969,7 +1075,7 @@ class LatsterMusicWidget(BaseGlassWidget):
         make_backdrop = self.cfg.get("backdrop_opacity", 0.0) > 0.005
         req_size = self.art.size
         req = (url, req_size, self.cfg["adapt_to_art"], make_backdrop)
-        if url == self.art_url and (self.art.pixmap is not None or self._art_loading == req):
+        if url == self.art_url and (self._loaded_req == req or self._art_loading == req):
             return
         self.art_url = url
         self.art_gen += 1
@@ -1056,6 +1162,7 @@ class LatsterMusicWidget(BaseGlassWidget):
 
     def on_art(self, gen, qimg, accent, backdrop_qimg, size):
         if gen == self.art_gen:
+            self._loaded_req = self._art_loading
             self._art_loading = None
             self._last_loaded_art_size = size
             self.art.set_pixmap(QPixmap.fromImage(qimg))
@@ -1066,12 +1173,14 @@ class LatsterMusicWidget(BaseGlassWidget):
     def on_art_failed(self, url, gen):
         if gen == self.art_gen:
             self._art_loading = None
+            self._loaded_req = None
             self.art.set_pixmap(None)
             self.backdrop_pm = None
             self.set_art_accent(None)
             self.card.update()
             self.art_fail_url = url
-            self.art_fail_until = time.monotonic() + ART_RETRY_SECONDS
+            cooldown = 1.0 if url.startswith("file://") else ART_RETRY_SECONDS
+            self.art_fail_until = time.monotonic() + cooldown
             self.art_url = None
 
     def set_art_accent(self, accent):
@@ -1095,6 +1204,17 @@ class LatsterMusicWidget(BaseGlassWidget):
         self.artist_lbl.setText("")
         self.set_art(None)
         self.length_us = 0
+        self.track_id = ""
+        self.active_player_label = ""
+        self.shuffle_state = None
+        self.loop_state = "None"
+        if self.shuffle_btn.property("activeToggle") or self.loop_btn.property("activeToggle"):
+            self.shuffle_btn.setProperty("activeToggle", False)
+            self.loop_btn.setProperty("activeToggle", False)
+            for btn in (self.shuffle_btn, self.loop_btn):
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+            self._update_icons()
         self.elapsed.setText("0:00")
         self.total.setText("0:00")
         if time.monotonic() > self.seek_hold:
@@ -1184,33 +1304,45 @@ def main():
             parser.error("import requires a .latster pack path")
         _run_cli_import(args.pack_path)
         return
-    if cmd == "settings" and args.pack_path:
-        try:
-            import_latster_pack(args.pack_path, app_name=APP_NAME)
-        except PackError as exc:
-            print(f"{SCRIPT_NAME}: {exc}", file=sys.stderr)
-            sys.exit(1)
-
     if cmd == "quit":
         send_command("quit", app_name=APP_NAME)
         return
+    sync_linux_desktop_entry(APP_NAME)
+
+    app = QApplication([APP_NAME, *sys.argv[1:]])
+    app.setApplicationName("Latster Music Widget")
+    app.setDesktopFileName(APP_NAME)
+    app.setQuitOnLastWindowClosed(False)
 
     if cmd == "settings" and args.pack_path:
+        try:
+            res = import_latster_pack(args.pack_path, app_name=APP_NAME)
+        except PackError as exc:
+            QMessageBox.critical(None, "Theme Pack Import Failed", str(exc))
+            sys.exit(1)
+        m = res["manifest"]
+        by_txt = f" by {m['author']}" if m.get("author") else ""
         if send_command("reload", app_name=APP_NAME):
             send_command("settings", app_name=APP_NAME)
+            QMessageBox.information(
+                None,
+                "Theme Pack Imported",
+                f"Applied '{m['pack_name']}'{by_txt}.",
+            )
             return
     elif send_command(cmd or "new", app_name=APP_NAME):
         return
 
-    app = QApplication(sys.argv)
-    app.setApplicationName("Latster Music Widget")
-    app.setDesktopFileName("latster-music-widget")
-    app.setQuitOnLastWindowClosed(False)
-
-    LatsterMusicWidget(
+    widget = LatsterMusicWidget(
         force_visible=cmd in ("toggle", "settings"),
         open_settings=(cmd == "settings"),
     )
+    if cmd == "settings" and args.pack_path:
+        QMessageBox.information(
+            widget.settings_win,
+            "Theme Pack Imported",
+            f"Applied '{m['pack_name']}'{by_txt}.",
+        )
     sys.exit(app.exec())
 
 

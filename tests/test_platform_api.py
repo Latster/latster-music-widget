@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import os
 import plistlib
 import sys
@@ -132,6 +133,21 @@ class MediaBackendTests(unittest.TestCase):
         self.assertIsInstance(backend, media_backend.NullMediaBackend)
         self.assertIsNone(backend.get_state())
 
+    def test_winrt_timeline_times_handles_epoch_and_start_offset(self):
+        from datetime import timedelta
+        tl = types.SimpleNamespace(
+            start_time=timedelta(seconds=10),
+            position=timedelta(seconds=25),
+            end_time=timedelta(seconds=70),
+            last_updated_time=datetime(1601, 1, 1, tzinfo=timezone.utc),
+        )
+        start_us, rel_pos_us, length_us = media_backend._winrt_timeline_times("Playing", tl)
+        self.assertEqual(start_us, 10_000_000)
+        self.assertEqual(length_us, 60_000_000)
+        self.assertEqual(rel_pos_us, 15_000_000)
+        self.assertTrue(media_backend.MprisMediaBackend.supports_volume)
+        self.assertFalse(media_backend.WindowsMediaBackend.supports_volume)
+
 
 class AutostartTests(unittest.TestCase):
     def test_linux_desktop_autostart(self):
@@ -191,6 +207,38 @@ class AutostartTests(unittest.TestCase):
             self.assertTrue(autostart.is_enabled("latster-music-widget", platform_name="win32"))
             self.assertTrue(autostart.disable("latster-music-widget", platform_name="win32"))
             self.assertFalse(autostart.is_enabled("latster-music-widget", platform_name="win32"))
+
+    def test_linux_desktop_nodisplay_sync_when_launcher_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_home = os.path.join(tmp, "share")
+            apps_dir = os.path.join(data_home, "applications")
+            os.makedirs(apps_dir, exist_ok=True)
+            desktop = os.path.join(apps_dir, "latster-music-widget.desktop")
+            with open(desktop, "w", encoding="utf-8") as f:
+                f.write("[Desktop Entry]\nType=Application\nName=Latster Music Widget\nIcon=latster-music-widget\n")
+
+            with patch.dict(os.environ, {"XDG_DATA_HOME": data_home, "XDG_DATA_DIRS": tmp}), \
+                 patch("platform_api.autostart.shutil.which", return_value=None), \
+                 patch("platform_api.autostart.os.path.exists", return_value=False):
+                self.assertFalse(autostart.is_latster_launcher_installed(platform_name="linux"))
+                self.assertTrue(autostart.sync_linux_desktop_entry("latster-music-widget", platform_name="linux"))
+                with open(desktop, "r", encoding="utf-8") as f:
+                    self.assertNotIn("NoDisplay=true", f.read())
+
+                launcher = os.path.join(apps_dir, "latster.desktop")
+                with open(launcher, "w", encoding="utf-8") as f:
+                    f.write("[Desktop Entry]\nName=Latster\n")
+                self.assertTrue(autostart.is_latster_launcher_installed(platform_name="linux"))
+                self.assertTrue(autostart.sync_linux_desktop_entry("latster-music-widget", platform_name="linux"))
+                with open(desktop, "r", encoding="utf-8") as f:
+                    content = f.read()
+                self.assertIn("NoDisplay=true", content)
+                self.assertIn("Icon=latster-music-widget", content)
+
+                os.remove(launcher)
+                self.assertTrue(autostart.sync_linux_desktop_entry("latster-music-widget", platform_name="linux"))
+                with open(desktop, "r", encoding="utf-8") as f:
+                    self.assertNotIn("NoDisplay=true", f.read())
 
 
 class WindowingAcceleratorTests(unittest.TestCase):

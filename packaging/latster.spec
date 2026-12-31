@@ -2,7 +2,9 @@ import os
 import sys
 
 ROOT = os.path.dirname(SPECPATH)
-ICON_PATH = os.path.join(ROOT, "assets", "latster_logo.png")
+ICO_PATH = os.path.join(ROOT, "build", "latster_logo.ico")
+PNG_ICON_PATH = os.path.join(ROOT, "assets", "latster_logo.png")
+ICON_PATH = ICO_PATH if (sys.platform.startswith("win") and os.path.isfile(ICO_PATH)) else PNG_ICON_PATH
 
 hidden_imports = [
     "platform_api",

@@ -105,6 +105,18 @@ jobs:
           assert cfg["card_color"] == "#1a1b26", cfg
           PY
 
+          mkdir -p /tmp/latster-smoke-run
+          XDG_CONFIG_HOME=/tmp/latster-smoke-cfg XDG_RUNTIME_DIR=/tmp/latster-smoke-run QT_QPA_PLATFORM=offscreen \
+            latster-music-widget settings &
+          pid=$!
+          for _ in $(seq 1 40); do
+            [ -f /tmp/latster-smoke-run/latster-music-widget.ipc.json ] && break
+            sleep 0.25
+          done
+          test -f /tmp/latster-smoke-run/latster-music-widget.ipc.json
+          XDG_RUNTIME_DIR=/tmp/latster-smoke-run latster-music-widget quit
+          wait "$pid"
+
       - name: Upload Linux .deb artifact
         uses: actions/upload-artifact@v4
         with:
@@ -148,10 +160,10 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: python -m unittest discover -s tests -v
 
-      - name: Build PyInstaller Windows bundle and icon
+      - name: Build Windows icon and PyInstaller bundle
         run: |
+          python -c "import os; from PIL import Image; os.makedirs('build', exist_ok=True); im = Image.open('assets/latster_logo.png').convert('RGBA'); im.resize((256, 256), Image.Resampling.NEAREST).save('build/latster_logo.ico', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
           pyinstaller --noconfirm packaging\latster.spec
-          python -c "import os; from PIL import Image; os.makedirs('build', exist_ok=True); Image.open('assets/latster_logo.png').convert('RGBA').save('build/latster_logo.ico', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
 
       - name: Smoke test Windows executable
         shell: pwsh
@@ -187,6 +199,24 @@ jobs:
 
           python -c "import json, os, sys; cfg = json.load(open(os.path.join(sys.argv[1], 'Latster', 'latster-music-widget', 'config.json'), encoding='utf-8')); assert cfg['width'] == 512 and cfg['card_color'] == '#1a1b26', cfg" "$tmpRoot"
           if ($LASTEXITCODE -ne 0) { throw "Imported config verification failed" }
+
+          $proc = Start-Process -FilePath $exe -ArgumentList @("settings") -PassThru
+          $ipcFile = Join-Path $tmpRoot "Latster\latster-music-widget\latster-music-widget.ipc.json"
+          for ($i = 0; $i -lt 40; $i++) {
+            if (Test-Path $ipcFile) { break }
+            Start-Sleep -Milliseconds 250
+          }
+          if (-not (Test-Path $ipcFile)) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            throw "Windows GUI executable did not create IPC endpoint"
+          }
+          $pQuit = Start-Process -FilePath $exe -ArgumentList @("quit") -Wait -PassThru
+          if ($pQuit.ExitCode -ne 0) { throw "quit exited with $($pQuit.ExitCode)" }
+          $exited = $proc.WaitForExit(10000)
+          if (-not $exited -or $proc.ExitCode -ne 0) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            throw "Windows GUI executable did not exit cleanly on quit"
+          }
 
       - name: Build Windows portable .zip and Inno Setup installer
         shell: pwsh

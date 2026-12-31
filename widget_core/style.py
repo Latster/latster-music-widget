@@ -147,7 +147,7 @@ QSlider::handle:horizontal {{
     background: transparent;
 }}
 
-QSlider:hover::handle:horizontal {{
+QSlider::handle:horizontal:hover {{
     background: {t};
 }}
 

@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+if command -v latster-music-widget >/dev/null 2>&1; then
+  latster-music-widget quit >/dev/null 2>&1 || true
+fi
+pkill -f '/opt/latster/latster-music-widget/latster-music-widget' >/dev/null 2>&1 || true
+
+exit 0

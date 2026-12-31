@@ -28,6 +28,12 @@ def _parse_pactl_vol(vol_dict):
     return (sum(vals) / len(vals)) if vals else None
 
 
+_PLAYER_ALIASES = {
+    "chromium": ("chromium", "googlechrome", "chrome", "brave", "vivaldi"),
+    "chrome": ("googlechrome", "chrome", "chromium"),
+}
+
+
 def _find_sink_inputs(player_label):
     if not shutil.which("pactl"):
         return [], None
@@ -43,6 +49,7 @@ def _find_sink_inputs(player_label):
         return [], None
 
     needle = _norm(player_label)
+    needles = _PLAYER_ALIASES.get(needle, (needle,) if needle else ())
     exact, fallback = [], []
     for item in items:
         idx = item.get("index")
@@ -57,7 +64,11 @@ def _find_sink_inputs(player_label):
             str(props.get("media.name") or ""),
         ]
         norm_fields = [_norm(f) for f in fields if f]
-        if needle and any(needle in nf or nf in needle for nf in norm_fields):
+        if needles and any(
+            n in nf or (len(nf) >= 3 and nf in n)
+            for n in needles
+            for nf in norm_fields
+        ):
             exact.append((idx, vol))
         elif needle and ("youtube" in needle or "music" in needle):
             if any(("peardesktop" in nf or "electron" in nf or "youtubemusic" in nf) for nf in norm_fields):
@@ -149,9 +160,49 @@ class MprisClient:
         self._stream_vol_cache = {}
         self._stream_vol_inflight = set()
         self._last_stream_poll = {}
+        self._target_player = "auto"
+        self._cached_snap = None
+        self._cached_players = []
+        self._closing = False
+        self._poll_wake = threading.Event()
         self._watch_dbus()
         self._loop = GLib.MainLoop()
         threading.Thread(target=self._loop.run, daemon=True).start()
+        self._poll_wake.set()
+        threading.Thread(target=self._poll_loop, daemon=True).start()
+
+    def close(self):
+        self._closing = True
+        self._poll_wake.set()
+        with self._lock:
+            if self._vol_verify_timer is not None:
+                self._vol_verify_timer.cancel()
+                self._vol_verify_timer = None
+        try:
+            if self._loop.is_running():
+                self._GLib.idle_add(self._loop.quit)
+        except Exception:
+            pass
+
+    def _poll_loop(self):
+        while not self._closing:
+            self._poll_wake.wait(timeout=0.45)
+            if self._closing:
+                break
+            self._poll_wake.clear()
+            with self._lock:
+                target = self._target_player
+            try:
+                players = self._list_players_sync()
+                snap = self._fetch_snapshot(target, players=players)
+                with self._lock:
+                    prev = self._cached_snap
+                    self._cached_players = players
+                    self._cached_snap = snap
+                if snap != prev:
+                    self._on_update()
+            except Exception:
+                pass
 
     def _watch_dbus(self):
         self._bus.signal_subscribe(
@@ -176,12 +227,12 @@ class MprisClient:
     def _on_name_owner_changed(self, _conn, _sender, _path, _iface, _sig, params):
         name = params.unpack()[0]
         if name.startswith(MPRIS_PREFIX):
-            self._on_update()
+            self._poll_wake.set()
 
     def _on_props_changed(self, _conn, _sender, _path, _iface, _sig, _params):
-        self._on_update()
+        self._poll_wake.set()
 
-    def list_players(self):
+    def _list_players_sync(self):
         res = self._bus.call_sync(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
@@ -195,6 +246,19 @@ class MprisClient:
         )
         names = [n for n in res.unpack()[0] if n.startswith(MPRIS_PREFIX)]
         return sorted(names)
+
+    def list_players(self):
+        with self._lock:
+            cached = list(self._cached_players)
+        if cached:
+            return cached
+        try:
+            players = self._list_players_sync()
+            with self._lock:
+                self._cached_players = players
+            return list(players)
+        except Exception:
+            return []
 
     def _get_all_props(self, bus_name):
         res = self._bus.call_sync(
@@ -224,8 +288,9 @@ class MprisClient:
         )
         return res.unpack()[0]
 
-    def _pick_player(self, target):
-        players = self.list_players()
+    def _pick_player(self, target, players=None):
+        if players is None:
+            players = self._list_players_sync()
         if not players:
             return None, None
         want = (target or "auto").strip().lower()
@@ -260,8 +325,18 @@ class MprisClient:
         return short.split(".")[0]
 
     def snapshot(self, target_player="auto"):
-        bus_name, props = self._pick_player(target_player)
-        self._active_bus_name = bus_name
+        with self._lock:
+            changed = target_player != self._target_player
+            self._target_player = target_player
+            snap = self._cached_snap
+        if changed:
+            self._poll_wake.set()
+        return snap
+
+    def _fetch_snapshot(self, target_player="auto", players=None):
+        bus_name, props = self._pick_player(target_player, players=players)
+        with self._lock:
+            self._active_bus_name = bus_name
         if not bus_name or props is None:
             return None
 
@@ -321,6 +396,7 @@ class MprisClient:
             self._stream_vol_inflight.add(player_label)
 
         def worker():
+            vol = None
             try:
                 vol = _get_audio_volume(player_label)
             finally:
@@ -341,7 +417,8 @@ class MprisClient:
         ).start()
 
     def _call_async(self, method, variant=None):
-        bus_name = self._active_bus_name
+        with self._lock:
+            bus_name = self._active_bus_name
         if not bus_name:
             return
 
@@ -360,11 +437,14 @@ class MprisClient:
                 )
             except Exception:
                 pass
+            finally:
+                self._poll_wake.set()
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _set_prop_async(self, prop, value_variant):
-        bus_name = self._active_bus_name
+        with self._lock:
+            bus_name = self._active_bus_name
         if not bus_name:
             return
 
@@ -383,6 +463,8 @@ class MprisClient:
                 )
             except Exception:
                 pass
+            finally:
+                self._poll_wake.set()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -397,10 +479,10 @@ class MprisClient:
 
     def set_volume(self, value, player_label=""):
         value = max(0.0, min(1.0, float(value)))
-        bus_name = self._active_bus_name
-        label = player_label or (self._short_label(bus_name) if bus_name else "")
         with self._lock:
+            bus_name = self._active_bus_name
             supported = self._mpris_vol_supported.get(bus_name)
+        label = player_label or (self._short_label(bus_name) if bus_name else "")
         if not bus_name or supported is False:
             self._apply_stream_vol_async(label, value)
             return

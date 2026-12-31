@@ -1,6 +1,42 @@
 #!/bin/sh
 set -e
 
+DESKTOP="/usr/share/applications/latster-music-widget.desktop"
+
+has_latster_launcher() {
+  for p in \
+    /usr/share/applications/latster.desktop \
+    /usr/share/applications/latster-launcher.desktop \
+    /usr/local/share/applications/latster.desktop \
+    /usr/local/share/applications/latster-launcher.desktop \
+    /opt/latster/latster-launcher \
+    /usr/bin/latster-launcher \
+    /usr/bin/latster; do
+    [ -e "$p" ] && return 0
+  done
+  if [ -n "${SUDO_USER:-}" ]; then
+    sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+    if [ -n "$sudo_home" ]; then
+      for p in \
+        "$sudo_home/.local/share/applications/latster.desktop" \
+        "$sudo_home/.local/share/applications/latster-launcher.desktop"; do
+        [ -e "$p" ] && return 0
+      done
+    fi
+  fi
+  return 1
+}
+
+if [ -f "$DESKTOP" ]; then
+  if has_latster_launcher; then
+    grep -q '^NoDisplay=' "$DESKTOP" \
+      && sed -i 's/^NoDisplay=.*/NoDisplay=true/' "$DESKTOP" \
+      || printf 'NoDisplay=true\n' >> "$DESKTOP"
+  else
+    sed -i '/^NoDisplay=true$/d' "$DESKTOP"
+  fi
+fi
+
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 fi

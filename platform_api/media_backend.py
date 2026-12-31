@@ -1,7 +1,9 @@
 from abc import ABC, abstractmethod
 import asyncio
+from collections import OrderedDict
 import hashlib
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -11,6 +13,8 @@ from .paths import cache_dir as platform_cache_dir, is_linux, is_macos, is_windo
 
 class MediaBackend(ABC):
     """Cross-platform interface for media playback inspection and control."""
+
+    supports_volume = False
 
     @abstractmethod
     def get_state(self, target_player="auto"):
@@ -45,9 +49,14 @@ class MediaBackend(ABC):
         """Return available player identifiers."""
         return []
 
+    def shutdown(self):
+        """Clean up background workers and temporary caches."""
+
 
 class NullMediaBackend(MediaBackend):
     """Safe no-op MediaBackend used on platforms without a native backend."""
+
+    supports_volume = False
 
     def __init__(self, _on_update=None):
         pass
@@ -73,6 +82,8 @@ class NullMediaBackend(MediaBackend):
 
 class MprisMediaBackend(MediaBackend):
     """Linux MPRIS2 backend adapter wrapping latster_mpris.MprisClient."""
+
+    supports_volume = True
 
     def __init__(self, on_update=None, client=None):
         if client is None:
@@ -107,9 +118,50 @@ class MprisMediaBackend(MediaBackend):
     def list_players(self):
         return self._client.list_players()
 
+    def shutdown(self):
+        close = getattr(self._client, "close", None)
+        if callable(close):
+            close()
+
+
+def _td_to_us(td):
+    if td is None:
+        return 0
+    if hasattr(td, "total_seconds"):
+        return max(0, int(td.total_seconds() * 1_000_000))
+    dur = getattr(td, "duration", 0)
+    return max(0, int(dur // 10))
+
+
+def _winrt_timeline_times(status, timeline):
+    pos_us = _td_to_us(getattr(timeline, "position", None))
+    end_us = _td_to_us(getattr(timeline, "end_time", None))
+    start_us = _td_to_us(getattr(timeline, "start_time", None))
+    length_us = max(0, end_us - start_us)
+    rel_pos_us = max(0, pos_us - start_us)
+
+    if status == "Playing" and timeline is not None:
+        last_upd = getattr(timeline, "last_updated_time", None)
+        if last_upd is not None and hasattr(last_upd, "timestamp"):
+            try:
+                ts = last_upd.timestamp()
+            except (OSError, OverflowError, ValueError):
+                ts = None
+            if ts is not None and ts > 0:
+                elapsed = max(0.0, time.time() - ts)
+                if elapsed < 120.0:
+                    rel_pos_us += int(elapsed * 1_000_000)
+
+    if length_us > 0:
+        rel_pos_us = min(length_us, rel_pos_us)
+    return start_us, rel_pos_us, length_us
+
 
 class WindowsMediaBackend(MediaBackend):
     """Windows SMTC backend via WinRT GlobalSystemMediaTransportControlsSessionManager."""
+
+    supports_volume = False
+    _MAX_ART_CACHE = 40
 
     def __init__(self, on_update=None):
         import winrt.windows.media.control as wmc
@@ -120,14 +172,22 @@ class WindowsMediaBackend(MediaBackend):
         self._repeat_enum = MediaPlaybackAutoRepeatMode
         self._DataReader = DataReader
         self._on_update = on_update or (lambda: None)
+        self._lock = threading.Lock()
+        self._closing = False
         self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._run_loop, daemon=True)
-        self._thread.start()
+        self._wake_ev = None
+        self._poll_task = None
         self._manager = None
         self._active_session = None
+        self._active_start_us = 0
+        self._target_player = "auto"
+        self._cached_state = None
+        self._cached_players = []
+        self._art_cache = OrderedDict()
         self._art_cache_dir = os.path.join(platform_cache_dir("latster-music-widget", "win32"), "winrt_art")
         os.makedirs(self._art_cache_dir, exist_ok=True)
-        self._art_cache = {}
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
         self._run(self._init_manager(), timeout=3.0)
 
     def _run_loop(self):
@@ -139,42 +199,138 @@ class WindowsMediaBackend(MediaBackend):
         return fut.result(timeout=timeout)
 
     def _fire(self, coro):
-        asyncio.run_coroutine_threadsafe(coro, self._loop)
+        if self._closing or not self._loop.is_running():
+            return
+        async def _guarded():
+            try:
+                await coro
+            except Exception:
+                pass
+            finally:
+                if self._wake_ev is not None:
+                    self._wake_ev.set()
+        asyncio.run_coroutine_threadsafe(_guarded(), self._loop)
+
+    def _wake(self):
+        if not self._closing and self._loop.is_running():
+            self._loop.call_soon_threadsafe(lambda: self._wake_ev.set() if self._wake_ev else None)
 
     async def _init_manager(self):
+        self._wake_ev = asyncio.Event()
         self._manager = await self._wmc.GlobalSystemMediaTransportControlsSessionManager.request_async()
         try:
-            self._manager.add_current_session_changed(lambda *_a: self._on_update())
-            self._manager.add_sessions_changed(lambda *_a: self._on_update())
+            self._manager.add_current_session_changed(lambda *_a: self._wake())
+            self._manager.add_sessions_changed(lambda *_a: self._wake())
         except Exception:
             pass
+        try:
+            snap = await self._snapshot_async(self._target_player)
+            players = self._list_players_sync()
+            with self._lock:
+                self._cached_state = snap
+                self._cached_players = players
+        except Exception:
+            pass
+        self._poll_task = asyncio.create_task(self._poll_loop())
+
+    async def _poll_loop(self):
+        while not self._closing:
+            try:
+                await asyncio.wait_for(self._wake_ev.wait(), timeout=0.45)
+                self._wake_ev.clear()
+            except asyncio.TimeoutError:
+                pass
+            if self._closing:
+                break
+            with self._lock:
+                target = self._target_player
+            try:
+                snap = await self._snapshot_async(target)
+                players = self._list_players_sync()
+                with self._lock:
+                    prev = self._cached_state
+                    self._cached_state = snap
+                    self._cached_players = players
+                if snap != prev:
+                    self._on_update()
+            except Exception:
+                pass
 
     @staticmethod
     def _short_label(aumid):
         base = (aumid or "Media").split("!")[0]
         return re_clean_app(base)
 
+    def _list_players_sync(self):
+        if self._manager is None:
+            return []
+        try:
+            return sorted({
+                str(getattr(s, "source_app_user_model_id", "") or "")
+                for s in (self._manager.get_sessions() or [])
+                if getattr(s, "source_app_user_model_id", "")
+            })
+        except Exception:
+            return []
+
     def _pick_session_sync(self, target_player="auto"):
         if self._manager is None:
             return None
         want = (target_player or "auto").strip().lower()
-        sessions = list(self._manager.get_sessions() or [])
+        try:
+            sessions = list(self._manager.get_sessions() or [])
+        except Exception:
+            sessions = []
         if want != "auto":
             for sess in sessions:
                 aumid = str(getattr(sess, "source_app_user_model_id", "") or "").lower()
                 if want in aumid:
                     return sess
             return None
-        cur = self._manager.get_current_session()
+
+        pb_enum = self._wmc.GlobalSystemMediaTransportControlsSessionPlaybackStatus
+        cur = None
+        try:
+            cur = self._manager.get_current_session()
+        except Exception:
+            pass
+        if cur is not None:
+            try:
+                cur_info = cur.get_playback_info()
+                if cur_info and cur_info.playback_status == pb_enum.PLAYING:
+                    return cur
+            except Exception:
+                pass
+        for sess in sessions:
+            try:
+                s_info = sess.get_playback_info()
+                if s_info and s_info.playback_status == pb_enum.PLAYING:
+                    return sess
+            except Exception:
+                continue
         if cur is not None:
             return cur
         return sessions[0] if sessions else None
 
+    def _prune_art_cache(self):
+        while len(self._art_cache) > self._MAX_ART_CACHE:
+            _k, old_path = self._art_cache.popitem(last=False)
+            if old_path and old_path not in self._art_cache.values():
+                try:
+                    os.remove(old_path)
+                except OSError:
+                    pass
+
     async def _read_thumbnail_uri(self, thumb_ref, track_key):
         if thumb_ref is None:
             return ""
-        if track_key in self._art_cache and os.path.isfile(self._art_cache[track_key]):
-            return "file:///" + self._art_cache[track_key].replace("\\", "/")
+        cached = self._art_cache.get(track_key)
+        if cached and os.path.isfile(cached):
+            self._art_cache.move_to_end(track_key)
+            return "file:///" + cached.replace("\\", "/")
+
+        stream = None
+        reader = None
         try:
             stream = await thumb_ref.open_read_async()
             size = int(stream.size)
@@ -189,19 +345,43 @@ class WindowsMediaBackend(MediaBackend):
                 with open(dest, "wb") as f:
                     f.write(raw)
             self._art_cache[track_key] = dest
+            self._art_cache.move_to_end(track_key)
+            self._prune_art_cache()
             return "file:///" + dest.replace("\\", "/")
         except Exception:
             return ""
+        finally:
+            for handle in (reader, stream):
+                if handle is not None:
+                    close = getattr(handle, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            pass
 
     async def _snapshot_async(self, target_player="auto"):
         sess = self._pick_session_sync(target_player)
         self._active_session = sess
         if sess is None:
+            self._active_start_us = 0
             return None
 
-        props = await sess.try_get_media_properties_async()
-        info = sess.get_playback_info()
-        timeline = sess.get_timeline_properties()
+        try:
+            props = await sess.try_get_media_properties_async()
+        except Exception:
+            props = None
+        try:
+            info = sess.get_playback_info()
+        except Exception:
+            info = None
+        try:
+            timeline = sess.get_timeline_properties()
+        except Exception:
+            timeline = None
+
+        if props is None and info is None:
+            return None
 
         pb_enum = self._wmc.GlobalSystemMediaTransportControlsSessionPlaybackStatus
         status_val = info.playback_status if info else None
@@ -217,24 +397,8 @@ class WindowsMediaBackend(MediaBackend):
         track_key = f"{aumid}|{title}|{artist}"
         art_url = await self._read_thumbnail_uri(getattr(props, "thumbnail", None), track_key)
 
-        def td_to_us(td):
-            if td is None:
-                return 0
-            if hasattr(td, "total_seconds"):
-                return max(0, int(td.total_seconds() * 1_000_000))
-            dur = getattr(td, "duration", 0)
-            return max(0, int(dur // 10))
-
-        pos_us = td_to_us(getattr(timeline, "position", None))
-        end_us = td_to_us(getattr(timeline, "end_time", None))
-        start_us = td_to_us(getattr(timeline, "start_time", None))
-        length_us = max(0, end_us - start_us)
-        if status == "Playing" and timeline is not None:
-            last_upd = getattr(timeline, "last_updated_time", None)
-            if last_upd is not None and hasattr(last_upd, "timestamp"):
-                elapsed = max(0.0, time.time() - last_upd.timestamp())
-                if elapsed < 120.0:
-                    pos_us = min(length_us, pos_us + int(elapsed * 1_000_000)) if length_us else pos_us
+        start_us, rel_pos_us, length_us = _winrt_timeline_times(status, timeline)
+        self._active_start_us = start_us
 
         shuffle = getattr(info, "is_shuffle_active", None)
         rep = getattr(info, "auto_repeat_mode", None)
@@ -251,7 +415,7 @@ class WindowsMediaBackend(MediaBackend):
             "title": title,
             "artist": artist,
             "art_url": art_url,
-            "pos_us": max(0, pos_us - start_us),
+            "pos_us": rel_pos_us,
             "length_us": length_us,
             "volume": None,
             "shuffle": bool(shuffle) if shuffle is not None else None,
@@ -260,10 +424,13 @@ class WindowsMediaBackend(MediaBackend):
         }
 
     def get_state(self, target_player="auto"):
-        try:
-            return self._run(self._snapshot_async(target_player), timeout=1.5)
-        except Exception:
-            return None
+        with self._lock:
+            changed = target_player != self._target_player
+            self._target_player = target_player
+            snap = self._cached_state
+        if changed:
+            self._wake()
+        return snap
 
     def play_pause(self):
         sess = self._active_session
@@ -283,7 +450,8 @@ class WindowsMediaBackend(MediaBackend):
     def seek(self, _track_id, pos_us):
         sess = self._active_session
         if sess is not None:
-            self._fire(sess.try_change_playback_position_async(max(0, int(pos_us)) * 10))
+            ticks = max(0, self._active_start_us + max(0, int(pos_us))) * 10
+            self._fire(sess.try_change_playback_position_async(ticks))
 
     def set_shuffle(self, enabled):
         sess = self._active_session
@@ -302,16 +470,17 @@ class WindowsMediaBackend(MediaBackend):
         self._fire(sess.try_change_auto_repeat_mode_async(mode))
 
     def list_players(self):
-        if self._manager is None:
-            return []
-        try:
-            return sorted({
-                str(getattr(s, "source_app_user_model_id", "") or "")
-                for s in (self._manager.get_sessions() or [])
-                if getattr(s, "source_app_user_model_id", "")
-            })
-        except Exception:
-            return []
+        with self._lock:
+            return list(self._cached_players)
+
+    def shutdown(self):
+        self._closing = True
+        self._wake()
+        if self._loop.is_running():
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        shutil.rmtree(self._art_cache_dir, ignore_errors=True)
 
 
 class MacOSMediaBackend(MediaBackend):

@@ -73,6 +73,7 @@ sed -e "s/^Version: @VERSION@$/Version: ${VERSION}/" \
     "$ROOT/debian/control" > "$STAGE/DEBIAN/control"
 
 install -m 0755 "$ROOT/debian/postinst" "$STAGE/DEBIAN/postinst"
+install -m 0755 "$ROOT/debian/prerm" "$STAGE/DEBIAN/prerm"
 install -m 0755 "$ROOT/debian/postrm" "$STAGE/DEBIAN/postrm"
 
 mkdir -p "$OUT_DIR"

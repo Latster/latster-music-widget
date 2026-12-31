@@ -1,6 +1,8 @@
 import os
 import re
+import shutil
 import signal
+import subprocess
 
 from .paths import is_linux, is_windows
 
@@ -30,6 +32,7 @@ _SPECIAL_VK = {
     "ESCAPE": 0x1B,
     "ESC": 0x1B,
     "BACKSPACE": 0x08,
+    "INSERT": 0x2D,
     "DELETE": 0x2E,
     "HOME": 0x24,
     "END": 0x23,
@@ -42,6 +45,47 @@ _SPECIAL_VK = {
 
 def is_wayland_session(platform_name=None):
     return is_linux(platform_name) and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+
+
+def is_qt_wayland():
+    try:
+        from PySide6.QtGui import QGuiApplication
+        return QGuiApplication.platformName().lower().startswith("wayland")
+    except Exception:
+        return False
+
+
+def start_system_move(widget):
+    handle = widget.windowHandle()
+    if handle is not None:
+        try:
+            return bool(handle.startSystemMove())
+        except Exception:
+            pass
+    return False
+
+
+def start_system_resize(widget, edge):
+    from PySide6.QtCore import Qt
+
+    handle = widget.windowHandle()
+    if handle is None:
+        return False
+    qt_edges = Qt.Edges()
+    if "n" in edge:
+        qt_edges |= Qt.TopEdge
+    if "s" in edge:
+        qt_edges |= Qt.BottomEdge
+    if "w" in edge:
+        qt_edges |= Qt.LeftEdge
+    if "e" in edge:
+        qt_edges |= Qt.RightEdge
+    if not qt_edges:
+        return False
+    try:
+        return bool(handle.startSystemResize(qt_edges))
+    except Exception:
+        return False
 
 
 def parse_accelerator(accel):
@@ -146,16 +190,22 @@ def _apply_win32_layer(hwnd, layer):
     user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
 
 
-def apply_widget_window_chrome(widget, layer="normal", platform_name=None):
-    """Apply frameless translucent widget flags across Qt6 platforms."""
+def _build_widget_flags(layer="normal"):
     from PySide6.QtCore import Qt
 
-    flags = Qt.FramelessWindowHint | Qt.Tool
+    flags = Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
     if layer == "above":
         flags |= Qt.WindowStaysOnTopHint
     elif layer == "below":
         flags |= Qt.WindowStaysOnBottomHint
+    return flags
 
+
+def apply_widget_window_chrome(widget, layer="normal", platform_name=None):
+    """Apply frameless translucent widget flags across Qt6 platforms."""
+    from PySide6.QtCore import Qt
+
+    flags = _build_widget_flags(layer)
     widget.setWindowFlags(flags)
     widget.setAttribute(Qt.WA_TranslucentBackground, True)
     widget.setAttribute(Qt.WA_ShowWithoutActivating, True)
@@ -168,18 +218,37 @@ def apply_widget_window_chrome(widget, layer="normal", platform_name=None):
             pass
 
 
+def _apply_linux_sticky_desktop(widget):
+    from PySide6.QtGui import QGuiApplication
+
+    if QGuiApplication.platformName().lower() != "xcb":
+        return
+    if not shutil.which("xprop"):
+        return
+    handle = widget.windowHandle()
+    xid = int(handle.winId()) if handle is not None else int(widget.internalWinId() or 0)
+    if not xid:
+        return
+    try:
+        subprocess.run(
+            ["xprop", "-id", str(xid), "-f", "_NET_WM_DESKTOP", "32c", "-set", "_NET_WM_DESKTOP", "4294967295"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=0.3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def apply_widget_layer(widget, layer, platform_name=None):
     """Update always-on-top / bottom / normal window layering safely for Qt6."""
     from PySide6.QtCore import Qt
 
     was_visible = widget.isVisible()
-    flags = Qt.FramelessWindowHint | Qt.Tool
-    if layer == "above":
-        flags |= Qt.WindowStaysOnTopHint
-    elif layer == "below":
-        flags |= Qt.WindowStaysOnBottomHint
+    flags = _build_widget_flags(layer)
+    recreated = widget.windowFlags() != flags
 
-    if widget.windowFlags() != flags:
+    if recreated:
         widget.setWindowFlags(flags)
         widget.setAttribute(Qt.WA_TranslucentBackground, True)
         widget.setAttribute(Qt.WA_ShowWithoutActivating, True)
@@ -193,6 +262,9 @@ def apply_widget_layer(widget, layer, platform_name=None):
             _apply_win32_layer(hwnd, layer)
         except Exception:
             pass
+    elif is_linux(platform_name) and widget.isVisible():
+        _apply_linux_sticky_desktop(widget)
+    return recreated
 
 
 class HotkeyManager:
